@@ -13,9 +13,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"devstack/internal/config"
+	"devstack/internal/docker"
 	"devstack/internal/ports"
 	"devstack/internal/router"
 	"devstack/internal/supervisor"
@@ -45,22 +48,31 @@ type Instance struct {
 	Repo     string        `json:"repo"`
 	URL      string        `json:"url,omitempty"` // the service to open
 	Services []ServiceView `json:"services"`
+	Tasks    []TaskView    `json:"tasks,omitempty"`
 }
 
 // Daemon holds the runtime state.
 type Daemon struct {
-	cfgDir    string
-	proxyPort int
-	mgr       *supervisor.Manager
-	table     atomic.Pointer[router.Table]
+	cfgDir      string
+	proxyPort   int
+	runtimeDir  string
+	mgr         *supervisor.Manager
+	docker      *docker.Client
+	mu          sync.Mutex
+	dockerCache map[string]dockerProbe
+	table       atomic.Pointer[router.Table]
 }
 
-// New builds a daemon. runtimeDir holds logs and port leases.
+// New builds a daemon. runtimeDir holds logs, port leases and generated
+// compose files.
 func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 	d := &Daemon{
-		cfgDir:    cfgDir,
-		proxyPort: proxyPort,
-		mgr:       supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs")),
+		cfgDir:      cfgDir,
+		proxyPort:   proxyPort,
+		runtimeDir:  runtimeDir,
+		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs")),
+		docker:      docker.Detect(),
+		dockerCache: map[string]dockerProbe{},
 	}
 	d.table.Store(emptyTable())
 	return d
@@ -127,6 +139,10 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 			return d.instance(p, worktree.Info{Path: p.Dir, Base: true}, liveStates(d.mgr.List())), nil
 		}
 	}
+
+	if len(store.Projects) == 0 {
+		return Instance{}, fmt.Errorf("no hay proyectos declarados en %s", d.cfgDir)
+	}
 	return Instance{}, fmt.Errorf("ningún proyecto declarado contiene %s", path)
 }
 
@@ -145,6 +161,15 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 	p, ok := store.Projects[inst.Project]
 	if !ok {
 		return Instance{}, fmt.Errorf("proyecto %q desapareció de la config", inst.Project)
+	}
+
+	for _, s := range p.Services {
+		if s.Compose == "" || !wanted(only, s.ID) {
+			continue
+		}
+		if err := d.composeUp(p, s); err != nil {
+			return Instance{}, err
+		}
 	}
 
 	for _, s := range p.Services {
@@ -179,16 +204,38 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 	return d.Resolve(path)
 }
 
-// Down stops every managed service of the instance and rebuilds routes.
-func (d *Daemon) Down(path string) error {
+// Down stops every managed service of the instance and rebuilds routes. The
+// notice explains when the shared database was deliberately left running, so
+// the CLI can show it instead of writing it to the daemon log.
+func (d *Daemon) Down(path string) (string, error) {
 	inst, err := d.Resolve(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := d.mgr.DownAll(key(inst.Project, inst.Worktree, "")); err != nil {
-		return err
+		return "", err
 	}
-	return d.rebuild()
+
+	notice := ""
+	store, _, err := config.LoadDir(d.cfgDir)
+	if err != nil {
+		return "", err
+	}
+	if p, ok := store.Projects[inst.Project]; ok {
+		if keep, owner := d.keepDocker(inst.Project, inst.Worktree); keep {
+			notice = "dejo docker arriba, " + owner + " sigue usándolo"
+		} else {
+			for _, s := range p.Services {
+				if s.Compose == "" {
+					continue
+				}
+				if err := d.composeDown(p, s); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	return notice, d.rebuild()
 }
 
 // Logs returns the last lines of one service log.
@@ -286,6 +333,16 @@ func (d *Daemon) instance(p config.Project, wt worktree.Info, live map[string]su
 			} else {
 				sv.State = "down"
 			}
+		case s.Compose != "":
+			sv.Port = s.Port
+			if d.composeRunning(p, s) {
+				sv.State = "up"
+				if s.URL != "" {
+					sv.Target = strings.TrimRight(s.URL, "/")
+				}
+			} else {
+				sv.State = "down"
+			}
 		case s.URL != "":
 			sv.State = "external"
 			sv.Target = strings.TrimRight(s.URL, "/")
@@ -312,6 +369,7 @@ func (d *Daemon) instance(p config.Project, wt worktree.Info, live map[string]su
 			}
 		}
 	}
+	inst.Tasks = tasksFor(p)
 	return inst
 }
 
@@ -418,7 +476,15 @@ func (d *Daemon) API() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		// The config dir and port are part of the identity: a client that
+		// asked for a different config must not be silently served by this
+		// daemon.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"config": d.cfgDir,
+			"port":   d.proxyPort,
+			"pid":    os.Getpid(),
+		})
 	})
 
 	mux.HandleFunc("GET /api/resolve", func(w http.ResponseWriter, r *http.Request) {
@@ -485,11 +551,12 @@ func (d *Daemon) API() http.Handler {
 			writeErr(w, errors.New("falta path"))
 			return
 		}
-		if err := d.Down(body.Path); err != nil {
+		notice, err := d.Down(body.Path)
+		if err != nil {
 			writeErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "notice": notice})
 	})
 
 	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
@@ -509,6 +576,27 @@ func (d *Daemon) API() http.Handler {
 
 	mux.HandleFunc("GET /api/routes", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, d.Routes())
+	})
+
+	mux.HandleFunc("POST /api/task", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Path string `json:"path"`
+			ID   string `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, err)
+			return
+		}
+		if body.Path == "" || body.ID == "" {
+			writeErr(w, errors.New("faltan path e id"))
+			return
+		}
+		res, err := d.RunTask(body.Path, body.ID, 10*time.Minute)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	return mux

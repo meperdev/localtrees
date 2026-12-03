@@ -38,8 +38,8 @@ func New(socketPath string) *Client {
 
 // Health reports whether the daemon answers.
 func (c *Client) Health() error {
-	var out map[string]any
-	return c.get("/api/health", nil, &out)
+	_, err := c.Info()
+	return err
 }
 
 // Resolve returns the instance for a path.
@@ -63,10 +63,14 @@ func (c *Client) Up(path string, services []string) (daemon.Instance, error) {
 	return out, err
 }
 
-// Down stops every managed service for the instance at path.
-func (c *Client) Down(path string) error {
-	var out map[string]any
-	return c.post("/api/down", map[string]any{"path": path}, &out)
+// Down stops every managed service for the instance at path and returns the
+// daemon's notice, if any.
+func (c *Client) Down(path string) (string, error) {
+	var out struct {
+		Notice string `json:"notice"`
+	}
+	err := c.post("/api/down", map[string]any{"path": path}, &out)
+	return out.Notice, err
 }
 
 // Routes returns the live route table.
@@ -125,4 +129,29 @@ func decode(res *http.Response, out any) error {
 		return nil
 	}
 	return json.NewDecoder(res.Body).Decode(out)
+}
+
+// Task runs a declared task and returns its output. Tasks can legitimately
+// take minutes (migrations, seeds), so this call gets its own timeout.
+func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
+	slow := &Client{http: &http.Client{Transport: c.http.Transport, Timeout: 15 * time.Minute}}
+	var out daemon.TaskResult
+	err := slow.post("/api/task", map[string]any{"path": path, "id": id}, &out)
+	return out, err
+}
+
+// Info is the daemon's identity, used to detect a daemon started with another
+// config or another proxy port.
+type Info struct {
+	OK     bool   `json:"ok"`
+	Config string `json:"config"`
+	Port   int    `json:"port"`
+	PID    int    `json:"pid"`
+}
+
+// Info reads the daemon identity.
+func (c *Client) Info() (Info, error) {
+	var out Info
+	err := c.get("/api/health", nil, &out)
+	return out, err
 }

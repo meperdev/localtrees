@@ -100,3 +100,25 @@ func TestLoadDirMissingDirectoryIsAnError(t *testing.T) {
 		t.Fatal("expected an error for a missing config dir")
 	}
 }
+
+func TestTaskListDecodesAndRejectsGarbage(t *testing.T) {
+	ok := Project{Tasks: []byte(`[{"id":"seed","cmd":"npm run seed","needs":["db"]},{"id":"migrate","label":"Migrar","dir":"backend","cmd":"npx prisma migrate dev"}]`)}
+	list, err := ok.TaskList()
+	if err != nil {
+		t.Fatalf("TaskList: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("got %d tasks, want 2", len(list))
+	}
+	if list[0].ID != "seed" || len(list[0].Needs) != 1 || list[0].Needs[0] != "db" {
+		t.Errorf("seed decoded wrong: %+v", list[0])
+	}
+	if list[1].Dir != "backend" || list[1].Label != "Migrar" {
+		t.Errorf("migrate decoded wrong: %+v", list[1])
+	}
+
+	bad := Project{ID: "x", Tasks: []byte(`{"not":"a list"}`)}
+	if _, err := bad.TaskList(); err == nil {
+		t.Fatal("expected an error for a malformed tasks block")
+	}
+}

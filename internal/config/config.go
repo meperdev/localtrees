@@ -39,6 +39,28 @@ type Project struct {
 	Tasks    json.RawMessage `json:"tasks,omitempty"`
 }
 
+// Task is one declared task (seed, migrate, studio...).
+type Task struct {
+	ID    string   `json:"id"`
+	Label string   `json:"label"`
+	Dir   string   `json:"dir"`
+	Cmd   string   `json:"cmd"`
+	Needs []string `json:"needs"`
+}
+
+// TaskList decodes the raw tasks block. A malformed block is reported, never
+// silently ignored: a task that silently disappears is worse than an error.
+func (p Project) TaskList() ([]Task, error) {
+	if len(p.Tasks) == 0 {
+		return nil, nil
+	}
+	var out []Task
+	if err := json.Unmarshal(p.Tasks, &out); err != nil {
+		return nil, fmt.Errorf("%s: tasks inválidas: %w", p.ID, err)
+	}
+	return out, nil
+}
+
 // Store is every project declared in a config directory, keyed by id.
 type Store struct {
 	Dir      string

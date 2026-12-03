@@ -31,6 +31,10 @@ const version = "0.2.0-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		var ec exitCode
+		if errors.As(err, &ec) {
+			os.Exit(int(ec))
+		}
 		fmt.Fprintf(os.Stderr, "devstack: %v\n", err)
 		os.Exit(1)
 	}
@@ -60,6 +64,10 @@ func run(args []string) error {
 		return cmdOpen(args[1:])
 	case "logs":
 		return cmdLogs(args[1:])
+	case "task":
+		return cmdTask(args[1:])
+	case "tasks":
+		return cmdTasks(args[1:])
 	case "mcp":
 		return cmdMCP(args[1:])
 	case "mcp-config":
@@ -93,6 +101,8 @@ func usage() {
   devstack open     [--path DIR]                     levanta y abre el navegador
   devstack routes   [--json]                         tabla de rutas viva
   devstack logs     [--path DIR] [--service id] [--lines N]
+  devstack tasks    [--path DIR]                       tareas declaradas
+  devstack task     <id> [--path DIR]                  corre una tarea
   devstack ui                                        abre el dashboard
   devstack switch   [--list] [--print]               rota entre worktrees vivos
   devstack bar      [--format plain|waybar|json]     salida para la barra
@@ -166,10 +176,28 @@ func socketPath() string { return filepath.Join(runtimeDir(), "devstackd.sock") 
 
 // ensureDaemon starts `devstack serve` detached when nobody answers, so every
 // command works on a cold machine without the user managing a background job.
+//
+// A running daemon is reused only when it serves the same config dir and the
+// same proxy port: one started with DEVDATA_CONFIG=other would otherwise
+// resolve paths against the wrong projects and say nothing.
 func ensureDaemon(c *common) (*client.Client, error) {
 	cl := client.New(socketPath())
-	if cl.Health() == nil {
-		return cl, nil
+	if info, err := cl.Info(); err == nil {
+		if info.Config == c.configDir() && info.Port == c.port {
+			return cl, nil
+		}
+		fmt.Fprintf(os.Stderr, "devstack: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
+			info.Config, info.Port, c.configDir(), c.port)
+		if info.PID > 0 {
+			_ = syscall.Kill(info.PID, syscall.SIGTERM)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := client.New(socketPath()).Info(); err != nil {
+				break
+			}
+			time.Sleep(60 * time.Millisecond)
+		}
 	}
 
 	if err := os.MkdirAll(runtimeDir(), 0o755); err != nil {
@@ -315,8 +343,12 @@ func cmdDown(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := cl.Down(path); err != nil {
+	notice, err := cl.Down(path)
+	if err != nil {
 		return err
+	}
+	if notice != "" {
+		fmt.Fprintln(os.Stderr, "devstack: "+notice)
 	}
 	fmt.Println("devstack: bajado")
 	return nil
@@ -546,6 +578,7 @@ func mcpHandler(cl *client.Client) func(string, json.RawMessage) (string, error)
 			Service  string   `json:"service"`
 			Services []string `json:"services"`
 			Lines    int      `json:"lines"`
+			ID       string   `json:"id"`
 		}
 		_ = json.Unmarshal(raw, &a)
 
@@ -597,13 +630,31 @@ func mcpHandler(cl *client.Client) func(string, json.RawMessage) (string, error)
 			return string(raw), nil
 
 		case "devstack_down":
-			if err := cl.Down(path); err != nil {
+			notice, err := cl.Down(path)
+			if err != nil {
 				return "", err
+			}
+			if notice != "" {
+				return "bajado. " + notice, nil
 			}
 			return "bajado", nil
 
 		case "devstack_logs":
 			return cl.Logs(path, a.Service, a.Lines)
+
+		case "devstack_task":
+			if a.ID == "" {
+				return "", errors.New("falta id de tarea; devstack_resolve las lista")
+			}
+			res, err := cl.Task(path, a.ID)
+			if err != nil {
+				return "", err
+			}
+			out := res.Output
+			if res.Exit != 0 {
+				out += fmt.Sprintf("\n[exit %d]", res.Exit)
+			}
+			return out, nil
 
 		case "devstack_routes":
 			routes, err := cl.Routes()
@@ -663,6 +714,11 @@ func mcpTools() []mcp.Tool {
 				"service": map[string]any{"type": "string", "description": "id del servicio"},
 				"lines":   map[string]any{"type": "integer", "description": "cantidad de líneas (default 80)"},
 			}),
+		},
+		{
+			Name:        "devstack_task",
+			Description: "Corre una tarea declarada del proyecto (seed, migrate, studio) en el worktree actual, levantando sus dependencias primero. Devuelve la salida y el código de salida. devstack_resolve lista las tareas disponibles.",
+			InputSchema: schema(map[string]any{"id": map[string]any{"type": "string", "description": "id de la tarea"}}),
 		},
 		{
 			Name:        "devstack_routes",

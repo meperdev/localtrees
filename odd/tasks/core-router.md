@@ -68,6 +68,18 @@ por stdin cuando no. Sin TTY y sin fzf falla explicando el camino
 barra (waybar, polybar, i3blocks, la de Omarchy) lo consume; el core no sabe que
 existen.
 
+**S12 — Servicios docker aislados por proyecto.**
+Un servicio con `compose` se levanta como proyecto compose propio
+(`devstack-<proyecto>`): sin `container_name` fijo, con el puerto declarado
+reescrito y con volúmenes y redes namespaced. La base de datos es del proyecto,
+no del worktree: se comparte entre worktrees y `down` no la baja si otro
+worktree todavía la usa.
+
+**S13 — Tareas declaradas.**
+`devstack task <id>` levanta sus `needs` y corre el comando con `bash -lc` en el
+directorio del worktree, propagando el código de salida. `devstack tasks` las
+lista y `devstack_resolve` las expone al agente.
+
 ## Tasks
 
 | ID | Specs | Ruta | Estado | Evidencia |
@@ -83,7 +95,9 @@ existen.
 | T9 | S9 | inline | done | `b2742b6` · dashboard en `devstack.localhost` |
 | T10 | S10 | inline | done | `b2742b6` · switch con fzf y fallback |
 | T11 | S11 | inline | done | `b2742b6` · bar --format |
-| T12 | S1 | — | pending | tareas declaradas (seed, migrate) |
+| T12 | S12 | inline | done | docker aislado, verificado con postgres real |
+| T13 | S13 | inline | done | `devstack task` + `devstack_task` en MCP |
+| T14 | S1 | — | pending | corrida real contra MeperPOS |
 
 ## Log
 
@@ -179,6 +193,29 @@ puerto aleatorio, así que un frontend cableado a `api:3004` se rompía aunque e
 proxy funcionara. Ahora el puerto declarado gana si está libre y solo se mueve
 el worktree que colisiona (`71b8063`). Verificado: base en :3000, worktree en
 :22779.
+
+**L19** — docker: se porta la semántica del CLI bash en vez de inventarla.
+`docker compose config --format json` → elegir el servicio por `container` (o el
+único) → borrar `container_name`, reescribir el primer puerto publicado al
+declarado, namespacing de volúmenes y redes, y `compose -p devstack-<proyecto>`.
+Verificado con `postgres:16-alpine`: contenedor `devstack-dk-postgres-1` en
+`127.0.0.1:5434->5432`.
+
+**L20** — decisión: la DB es del proyecto, no del worktree. `down` en un
+worktree no baja docker si otro worktree del proyecto sigue vivo, y nunca usa
+`down -v`: se conserva el volumen. Verificado con dos worktrees: bajar uno dejó
+el contenedor, bajar el otro lo sacó.
+
+**L21** — bug de operación encontrado: `ensureDaemon` reutilizaba cualquier
+daemon que respondiera, aunque hubiera arrancado con otro `DEVDATA_CONFIG`. Te
+resolvía contra el proyecto equivocado en silencio. Ahora `/api/health` publica
+config, puerto y pid, y el CLI reinicia el daemon cuando no coinciden.
+
+**L22** — dos fixes de UX de los que salieron de probar: la caché de estado
+docker se invalidaba tarde (mostraba `down` después de un `up`, ahora se
+invalida al cambiar); y el aviso "dejo docker arriba, X lo usa" se escribía en
+el stderr del daemon; ahora viaja en la respuesta y lo imprime el CLI. Además,
+una config sin proyectos dice eso en vez de "ningún proyecto contiene la ruta".
 
 **L18** — cierre. Estado entregable: `make build` / `make cap` / `make check`,
 sin target `install` a propósito. Pendientes que bloquean el reemplazo del CLI

@@ -5,7 +5,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Regression: the proxy used to capture the route table at construction time,
@@ -55,5 +57,50 @@ func TestResolveRejectsUnknownPath(t *testing.T) {
 	d := New(cfg, 80, t.TempDir())
 	if _, err := d.Resolve(t.TempDir()); err == nil {
 		t.Fatal("expected an error for a path outside every declared project")
+	}
+}
+
+func TestRunTaskReturnsOutputAndExitCode(t *testing.T) {
+	proj := t.TempDir()
+	cfg := t.TempDir()
+	body := `{
+		"name": "P",
+		"dir": "` + proj + `",
+		"services": [],
+		"tasks": [
+			{"id": "hello", "cmd": "echo hola; exit 3"},
+			{"id": "sub", "dir": "nested", "cmd": "pwd"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(cfg, "p.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(proj, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	d := New(cfg, 80, t.TempDir())
+
+	res, err := d.RunTask(proj, "hello", 10*time.Second)
+	if err != nil {
+		t.Fatalf("RunTask: %v", err)
+	}
+	if res.Exit != 3 {
+		t.Errorf("exit = %d, want 3", res.Exit)
+	}
+	if !strings.Contains(res.Output, "hola") {
+		t.Errorf("output = %q, missing the command output", res.Output)
+	}
+
+	sub, err := d.RunTask(proj, "sub", 10*time.Second)
+	if err != nil {
+		t.Fatalf("RunTask sub: %v", err)
+	}
+	if !strings.Contains(sub.Output, "nested") {
+		t.Errorf("task dir ignored: %q", sub.Output)
+	}
+
+	if _, err := d.RunTask(proj, "nope", time.Second); err == nil {
+		t.Fatal("expected an error for an unknown task")
 	}
 }

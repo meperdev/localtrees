@@ -85,6 +85,32 @@ red ni autenticación: funciona igual en opencode, Claude Code, Codex y Pi.
 Tools: `devstack_resolve`, `devstack_url`, `devstack_up`, `devstack_down`,
 `devstack_status`, `devstack_logs`, `devstack_routes`.
 
+## Docker
+
+Los servicios con `compose` se levantan como un proyecto compose aislado
+(`devstack-<proyecto>`): sin `container_name` fijo, con el puerto declarado en
+devstack y con volúmenes y redes propios. Dos proyectos no comparten nada por
+accidente.
+
+La base de datos es **del proyecto, no del worktree**: dos worktrees comparten
+la misma. `down` en un worktree no la baja si otro la está usando, y siempre
+conserva el volumen — `down` apaga, no borra datos.
+
+Si el socket de docker no te deja, devstack usa `sudo -n docker` y nunca abre un
+diálogo: un daemon sin terminal no puede pedir contraseña. Si tampoco hay `sudo
+-n`, lo dice en vez de colgarse.
+
+## Tareas
+
+```
+devstack tasks             # lista las declaradas
+devstack task seed         # corre, levantando sus `needs`
+```
+
+`needs` se levanta antes (procesos o docker). El comando corre con `bash -lc`
+en el directorio del worktree y el código de salida se propaga, así que
+`devstack task migrate || exit` funciona como esperás.
+
 ## Alcance
 
 Esto es ruteo y procesos. **No** hace namespacing de datos, ni snapshots de DB,
@@ -103,29 +129,25 @@ ni interfaz gráfica.
 - [x] Dashboard embebido en `devstack.localhost`
 - [x] `switch` con fzf y fallback numerado
 - [x] `bar` como adaptador (plain/waybar/json)
-- [ ] Servicios docker (compose)
-- [ ] Tareas declaradas (seed, migrate)
+- [x] Servicios docker con compose aislado por proyecto
+- [x] Tareas declaradas con `needs` y código de salida
 
 ## Pendiente (handoff)
 
 Esto **todavía no reemplaza** al CLI bash en `~/.local/bin/devstack`. No lo
 instales encima hasta cerrar estos puntos:
 
-1. **Servicios docker**: `db` de MeperPOS es `type: docker` con compose.
-   devstackd lo marca `declared` y no lo levanta. Sin Postgres, el backend no
-   arranca solo.
-2. **Tareas declaradas**: `seed`, `migrate`, `studio` no están implementadas.
-   Ojo: el CLI bash sí las tiene.
-3. **Corrida real**: solo se probó contra un repo sintético con
-   `python3 -m http.server`. Falta MeperPOS (Nest + Prisma + Next).
-4. **Huérfanos**: si el daemon muere, los procesos hijos sobreviven y el
+1. **Corrida real**: solo se probó contra repos sintéticos (python server +
+   postgres local). Falta MeperPOS (Nest + Prisma + Next) para ver si el
+   backend levanta con el puerto inyectado y su `.env`.
+2. **Huérfanos**: si el daemon muere, los procesos hijos sobreviven y el
    próximo daemon no los conoce (no hay pidfiles persistidos).
-5. **Health en `up`**: devuelve `starting` sin esperar; un `up && curl` puede
+3. **Health en `up`**: devuelve `starting` sin esperar; un `up && curl` puede
    fallar.
-6. **Autostart**: no hay unit de systemd; el daemon no sobrevive el reboot.
-7. **Plataforma**: solo Linux (`setcap`, `SysProcAttr`).
+4. **Autostart**: no hay unit de systemd; el daemon no sobrevive el reboot.
+5. **Plataforma**: solo Linux (`setcap`, `SysProcAttr`).
 
-El punto 1 y el 2 son los que bloquean el reemplazo. El 3 es el que revela
-sorpresas.
+El punto 1 es el que revela sorpresas y el que falta para confiar en el
+reemplazo.
 
 Detalle y evidencia: `odd/tasks/core-router.md`.
