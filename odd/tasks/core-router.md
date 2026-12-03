@@ -97,7 +97,7 @@ lista y `devstack_resolve` las expone al agente.
 | T11 | S11 | inline | done | `b2742b6` · bar --format |
 | T12 | S12 | inline | done | `2dd12b7` · postgres real en :5434 |
 | T13 | S13 | inline | done | `2dd12b7` · task + devstack_task |
-| T14 | S1 | — | pending | corrida real contra MeperPOS |
+| T14 | S1 | — | partial | devstack ok; bloqueado en `npm ci` de MeperPOS (L23) |
 
 ## Log
 
@@ -216,6 +216,19 @@ docker se invalidaba tarde (mostraba `down` después de un `up`, ahora se
 invalida al cambiar); y el aviso "dejo docker arriba, X lo usa" se escribía en
 el stderr del daemon; ahora viaja en la respuesta y lo imprime el CLI. Además,
 una config sin proyectos dice eso en vez de "ningún proyecto contiene la ruta".
+
+**L23** — corrida real contra MeperPOS: `db up :5434` (compose aislado,
+`postgres:15-alpine`), `api exited :3004`, `web exited :3003`. Los procesos
+arrancaron y murieron por `sh: 1: dotenv: not found` (no hay `node_modules`),
+visible con `devstack logs --service api`. El puerto declarado se respetó
+(`--port 3004`). No es una falla de devstack: falta `npm ci` en el repo. Ese
+paso no se ejecutó porque instala dependencias en el proyecto del usuario sin
+autorización explícita.
+
+**L24** — fix de diagnóstico salido de L23: un servicio que arrancó y murió
+mostraba `down`, indistinguible de "nunca lo intenté". Ahora conserva `exited`
+y el log queda accesible. Los estados indexan todos los procesos, no solo los
+vivos.
 
 **L18** — cierre. Estado entregable: `make build` / `make cap` / `make check`,
 sin target `install` a propósito. Pendientes que bloquean el reemplazo del CLI

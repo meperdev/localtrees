@@ -131,12 +131,12 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 		p := store.Projects[id]
 		if wtErr == nil {
 			if sameDir(p.Dir, wt.Root) {
-				return d.instance(p, wt, liveStates(d.mgr.List())), nil
+				return d.instance(p, wt, states(d.mgr.List())), nil
 			}
 			continue
 		}
 		if sameDir(p.Dir, path) || isUnder(path, p.Dir) {
-			return d.instance(p, worktree.Info{Path: p.Dir, Base: true}, liveStates(d.mgr.List())), nil
+			return d.instance(p, worktree.Info{Path: p.Dir, Base: true}, states(d.mgr.List())), nil
 		}
 	}
 
@@ -261,7 +261,7 @@ func (d *Daemon) rebuild() error {
 		return err
 	}
 
-	live := liveStates(d.mgr.List())
+	live := states(d.mgr.List())
 	byHost := map[string]router.Route{}
 
 	for _, id := range store.IDs() {
@@ -311,7 +311,7 @@ func (d *Daemon) rebuild() error {
 	return nil
 }
 
-func (d *Daemon) instance(p config.Project, wt worktree.Info, live map[string]supervisor.Status) Instance {
+func (d *Daemon) instance(p config.Project, wt worktree.Info, states map[string]supervisor.Status) Instance {
 	inst := Instance{
 		Project:  p.ID,
 		Name:     p.Name,
@@ -326,10 +326,12 @@ func (d *Daemon) instance(p config.Project, wt worktree.Info, live map[string]su
 
 		switch {
 		case s.Cmd != "":
-			if st, ok := live[key(p.ID, wt.Tag, s.ID)]; ok {
+			if st, ok := states[key(p.ID, wt.Tag, s.ID)]; ok {
 				sv.Port = st.Port
 				sv.State = st.State
-				sv.Target = loopback(st.Port)
+				if st.State != "exited" {
+					sv.Target = loopback(st.Port)
+				}
 			} else {
 				sv.State = "down"
 			}
@@ -373,12 +375,11 @@ func (d *Daemon) instance(p config.Project, wt worktree.Info, live map[string]su
 	return inst
 }
 
-func liveStates(all []supervisor.Status) map[string]supervisor.Status {
+// states indexes every known process, including the ones that already exited:
+// "down" and "exited" mean different things to whoever is debugging.
+func states(all []supervisor.Status) map[string]supervisor.Status {
 	out := make(map[string]supervisor.Status, len(all))
 	for _, st := range all {
-		if st.State == "exited" {
-			continue
-		}
 		out[st.Key] = st
 	}
 	return out
@@ -507,7 +508,7 @@ func (d *Daemon) API() http.Handler {
 			writeErr(w, err)
 			return
 		}
-		live := liveStates(d.mgr.List())
+		live := states(d.mgr.List())
 		var out []Instance
 		for _, id := range store.IDs() {
 			p := store.Projects[id]
