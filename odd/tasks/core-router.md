@@ -95,8 +95,8 @@ lista y `devstack_resolve` las expone al agente.
 | T9 | S9 | inline | done | `b2742b6` · dashboard en `devstack.localhost` |
 | T10 | S10 | inline | done | `b2742b6` · switch con fzf y fallback |
 | T11 | S11 | inline | done | `b2742b6` · bar --format |
-| T12 | S12 | inline | done | docker aislado, verificado con postgres real |
-| T13 | S13 | inline | done | `devstack task` + `devstack_task` en MCP |
+| T12 | S12 | inline | done | `2dd12b7` · postgres real en :5434 |
+| T13 | S13 | inline | done | `2dd12b7` · task + devstack_task |
 | T14 | S1 | — | pending | corrida real contra MeperPOS |
 
 ## Log
