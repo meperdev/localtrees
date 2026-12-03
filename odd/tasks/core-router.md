@@ -230,6 +230,24 @@ mostraba `down`, indistinguible de "nunca lo intenté". Ahora conserva `exited`
 y el log queda accesible. Los estados indexan todos los procesos, no solo los
 vivos.
 
+**L25** — corrida real completa (con `npm ci`, `prisma generate` y
+`prisma migrate deploy` aplicados). Stack arriba: `db`, `api`, `web`;
+`/api/health` → `{"status":"ok","database":"connected"}` por proxy; Next
+sirviendo `<title>MeperPOS</title>`; MCP devolviendo
+`http://meperpos.localhost`; `devstack task seed` con `needs: db` y exit 0.
+
+**L26** — hallazgos que no son de devstack sino del proyecto, y que bloquean el
+uso real: (a) `.env.development` apunta a DB :5432 y `PORT=3001` mientras la
+config declara :5434 y :3004, así que la API conecta a la base equivocada o a
+ninguna; (b) `NEXT_PUBLIC_API_URL` es una URL absoluta a :3001 compilada en el
+bundle, y el ruteo por hostname no puede interceptar llamadas del navegador a
+otro origen; (c) la tarea `migrate` usa `prisma migrate dev`, interactivo, que
+no puede correr desde MCP sin TTY.
+
+**L27** — implicación de diseño: para worktrees reales hace falta ruteo por path
+en el host del proyecto (`/api` → servicio api) y que el frontend use una URL
+relativa. Host-only no alcanza cuando el cliente llama a un puerto absoluto.
+
 **L18** — cierre. Estado entregable: `make build` / `make cap` / `make check`,
 sin target `install` a propósito. Pendientes que bloquean el reemplazo del CLI
 bash: servicios docker (el `db` de MeperPOS no se levanta), tareas declaradas, y

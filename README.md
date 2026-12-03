@@ -111,6 +111,29 @@ devstack task seed         # corre, levantando sus `needs`
 en el directorio del worktree y el código de salida se propaga, así que
 `devstack task migrate || exit` funciona como esperás.
 
+## Corrida real (MeperPOS)
+
+Validado con el stack completo: `db`, `api` y `web` arriba, `/api/health`
+respondiendo `{"status":"ok","database":"connected"}` a través del proxy, Next
+sirviendo `<title>MeperPOS</title>`, MCP devolviendo
+`http://meperpos.localhost` y `devstack task seed` corriendo con su
+`needs: db`.
+
+Tres cosas que aparecieron y **son del proyecto, no de devstack**:
+
+1. **Puertos desalineados.** `backend/.env.development` usa la DB en :5432 y
+   `PORT=3001`; la config de devstack declara :5434 y :3004. Con esa config la
+   API apunta a una base que no está, o a la de otro proyecto.
+2. **URL absoluta en el frontend.** `NEXT_PUBLIC_API_URL="http://localhost:3001/api"`
+   queda compilada en el bundle. Con worktrees, todas las sesiones llaman al
+   mismo puerto y el ruteo por hostname no puede arreglarlo: el navegador va
+   directo, sin pasar por el proxy.
+3. **`migrate` es interactivo.** La tarea usa `prisma migrate dev`, que pide
+   confirmación; desde MCP (sin TTY) no puede.
+
+El arreglo correcto para (2) es ruteo por path (`/api` en el host del proyecto)
+más `NEXT_PUBLIC_API_URL=/api`. Es la próxima pieza del router, no del proyecto.
+
 ## Alcance
 
 Esto es ruteo y procesos. **No** hace namespacing de datos, ni snapshots de DB,
