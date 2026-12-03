@@ -17,9 +17,14 @@ http://fix-login.meperpos.localhost  -> el worktree fix/login
 ## Build
 
 ```
-CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/devstack ./cmd/devstack
-sudo setcap cap_net_bind_service=+ep bin/devstack   # para escuchar en :80
+make build          # bin/devstack
+make cap            # build + setcap (necesario para :80)
+make check          # vet + tests
 ```
+
+`make cap` no es opcional si querés el puerto 80: cada `go build` pierde la
+capability. El binario no se instala sobre `~/.local/bin/devstack` todavía
+(ver Pendiente).
 
 ## Uso
 
@@ -98,6 +103,29 @@ ni interfaz gráfica.
 - [x] Dashboard embebido en `devstack.localhost`
 - [x] `switch` con fzf y fallback numerado
 - [x] `bar` como adaptador (plain/waybar/json)
+- [ ] Servicios docker (compose)
 - [ ] Tareas declaradas (seed, migrate)
+
+## Pendiente (handoff)
+
+Esto **todavía no reemplaza** al CLI bash en `~/.local/bin/devstack`. No lo
+instales encima hasta cerrar estos puntos:
+
+1. **Servicios docker**: `db` de MeperPOS es `type: docker` con compose.
+   devstackd lo marca `declared` y no lo levanta. Sin Postgres, el backend no
+   arranca solo.
+2. **Tareas declaradas**: `seed`, `migrate`, `studio` no están implementadas.
+   Ojo: el CLI bash sí las tiene.
+3. **Corrida real**: solo se probó contra un repo sintético con
+   `python3 -m http.server`. Falta MeperPOS (Nest + Prisma + Next).
+4. **Huérfanos**: si el daemon muere, los procesos hijos sobreviven y el
+   próximo daemon no los conoce (no hay pidfiles persistidos).
+5. **Health en `up`**: devuelve `starting` sin esperar; un `up && curl` puede
+   fallar.
+6. **Autostart**: no hay unit de systemd; el daemon no sobrevive el reboot.
+7. **Plataforma**: solo Linux (`setcap`, `SysProcAttr`).
+
+El punto 1 y el 2 son los que bloquean el reemplazo. El 3 es el que revela
+sorpresas.
 
 Detalle y evidencia: `odd/tasks/core-router.md`.

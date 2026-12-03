@@ -173,3 +173,16 @@ no se toma como validación.
 **L16** — verificación CLI: `switch --list` lista los dos worktrees con 1/1
 servicios; sin TTY ni fzf falla con la instrucción correcta; `bar --format
 waybar` emite `{"text":"dev 2","class":"up"}`.
+
+**L17** — defecto encontrado al revisar el estado: el allocator siempre daba un
+puerto aleatorio, así que un frontend cableado a `api:3004` se rompía aunque el
+proxy funcionara. Ahora el puerto declarado gana si está libre y solo se mueve
+el worktree que colisiona (`71b8063`). Verificado: base en :3000, worktree en
+:22779.
+
+**L18** — cierre. Estado entregable: `make build` / `make cap` / `make check`,
+sin target `install` a propósito. Pendientes que bloquean el reemplazo del CLI
+bash: servicios docker (el `db` de MeperPOS no se levanta), tareas declaradas, y
+una corrida real contra MeperPOS. Riesgos conocidos: huérfanos tras crash del
+daemon, `up` sin espera de health, sin autostart, solo Linux. El binario no se
+instala sobre `~/.local/bin/devstack` hasta cerrar esos puntos.
