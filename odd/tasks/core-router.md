@@ -80,9 +80,9 @@ existen.
 | T6 | S3 | inline | done | `c4ff6fe` · `internal/worktree` |
 | T7 | S5, S7 | inline | done | `internal/mcp` · `c4ff6fe` 
 | T8 | S8 | inline | done | `c4ff6fe` · :80 con setcap |
-| T9 | S9 | inline | done | `internal/ui` · dashboard en `devstack.localhost` |
-| T10 | S10 | inline | done | `devstack switch` con fzf y fallback |
-| T11 | S11 | inline | done | `devstack bar --format` |
+| T9 | S9 | inline | done | `b2742b6` · dashboard en `devstack.localhost` |
+| T10 | S10 | inline | done | `b2742b6` · switch con fzf y fallback |
+| T11 | S11 | inline | done | `b2742b6` · bar --format |
 | T12 | S1 | — | pending | tareas declaradas (seed, migrate) |
 
 ## Log
