@@ -59,10 +59,10 @@ comando exacto y sugiere `--port 7080`.
 | T2 | S6 | inline | done | `fe2cbf7` · config tests |
 | T3 | S3 | inline | done | derivación de hosts movida a `internal/daemon` (L9) |
 | T4 | S5 | inline | done | `fe2cbf7` · `serve\|routes` |
-| T5 | S1 | inline | done | allocator + supervisor + API |
-| T6 | S3 | inline | done | `internal/worktree` |
-| T7 | S5, S7 | inline | done | `internal/mcp` |
-| T8 | S8 | inline | done | :80 con setcap verificado |
+| T5 | S1 | inline | done | `c4ff6fe` · allocator + supervisor + API |
+| T6 | S3 | inline | done | `c4ff6fe` · `internal/worktree` |
+| T7 | S5, S7 | inline | done | `internal/mcp` · `c4ff6fe` 
+| T8 | S8 | inline | done | `c4ff6fe` · :80 con setcap |
 | T9 | S5 | — | pending | widget de barra / `devstack switch` |
 | T10 | S1 | — | pending | tareas declaradas (seed, migrate) |
 
