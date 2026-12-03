@@ -41,11 +41,20 @@ func New(runtimeDir string) *Allocator {
 	return a
 }
 
-// Acquire returns the sticky port for key when it is still free, otherwise a
-// new free port in the reserved range.
-func (a *Allocator) Acquire(key string) (int, error) {
+// Acquire returns a port for key. When prefer is a declared port and it is
+// free, it wins: a project that already wires 3004 into its frontend keeps
+// 3004, and only the worktree that actually collides moves. Without prefer,
+// the sticky port applies, then a free port in the reserved range.
+func (a *Allocator) Acquire(key string, prefer int) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	if prefer > 0 && a.used[prefer] == "" && portFree(prefer) {
+		a.leases[key] = prefer
+		a.used[prefer] = key
+		a.save()
+		return prefer, nil
+	}
 
 	if p, ok := a.leases[key]; ok && a.used[p] == "" && portFree(p) {
 		a.used[p] = key

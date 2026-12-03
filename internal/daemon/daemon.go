@@ -166,6 +166,7 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			Cmd:       s.Cmd,
 			Dir:       dir,
 			HealthURL: s.Health,
+			Port:      s.Port,
 		})
 		if err != nil {
 			return Instance{}, err

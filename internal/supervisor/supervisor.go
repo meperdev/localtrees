@@ -27,6 +27,7 @@ type Spec struct {
 	Cmd       string // may contain {port}
 	Dir       string // working directory, absolute
 	HealthURL string // may contain {port}
+	Port      int    // declared port; preferred when free, not required
 }
 
 // Status is the observable state of one managed process.
@@ -76,7 +77,7 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	}
 	m.mu.Unlock()
 
-	port, err := m.alloc.Acquire(s.Key)
+	port, err := m.alloc.Acquire(s.Key, s.Port)
 	if err != nil {
 		return Status{}, err
 	}

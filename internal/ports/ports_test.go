@@ -1,12 +1,15 @@
 package ports
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestAcquireIsStickyAcrossRelease(t *testing.T) {
 	dir := t.TempDir()
 	a := New(dir)
 
-	p1, err := a.Acquire("meperpos//web")
+	p1, err := a.Acquire("meperpos//web", 0)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -16,7 +19,7 @@ func TestAcquireIsStickyAcrossRelease(t *testing.T) {
 
 	a.Release("meperpos//web")
 
-	p2, err := a.Acquire("meperpos//web")
+	p2, err := a.Acquire("meperpos//web", 0)
 	if err != nil {
 		t.Fatalf("Acquire after release: %v", err)
 	}
@@ -30,7 +33,7 @@ func TestDistinctKeysGetDistinctLivePorts(t *testing.T) {
 
 	seen := map[int]string{}
 	for _, key := range []string{"a//web", "b//web", "c//web"} {
-		p, err := a.Acquire(key)
+		p, err := a.Acquire(key, 0)
 		if err != nil {
 			t.Fatalf("Acquire %s: %v", key, err)
 		}
@@ -44,7 +47,7 @@ func TestDistinctKeysGetDistinctLivePorts(t *testing.T) {
 func TestLeasesSurviveReload(t *testing.T) {
 	dir := t.TempDir()
 	a := New(dir)
-	p, err := a.Acquire("meperpos/fix-login/web")
+	p, err := a.Acquire("meperpos/fix-login/web", 0)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -57,5 +60,33 @@ func TestLeasesSurviveReload(t *testing.T) {
 	}
 	if got != p {
 		t.Fatalf("lease = %d, want %d", got, p)
+	}
+}
+
+func TestAcquireHonoursPreferredPort(t *testing.T) {
+	a := New(t.TempDir())
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pref := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	got, err := a.Acquire("p//web", pref)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	if got != pref {
+		t.Fatalf("got %d, want the declared port %d", got, pref)
+	}
+
+	// A second worktree declaring the same port must move, not steal it.
+	other, err := a.Acquire("q//web", pref)
+	if err != nil {
+		t.Fatalf("second Acquire: %v", err)
+	}
+	if other == pref {
+		t.Fatalf("port %d handed to two worktrees", pref)
 	}
 }

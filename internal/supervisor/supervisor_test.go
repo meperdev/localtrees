@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -130,5 +131,25 @@ func TestUpFailsOnMissingWorkdir(t *testing.T) {
 	_, err := m.Up(Spec{Key: "p//x", Cmd: "true", Dir: filepath.Join(t.TempDir(), "nope")})
 	if err == nil {
 		t.Fatal("expected an error for a missing working directory")
+	}
+}
+
+func TestDeclaredPortWinsWhenFree(t *testing.T) {
+	m, _ := newManager(t)
+	work := t.TempDir()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pref := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	st, err := m.Up(Spec{Key: "p//web", Service: "web", Cmd: "sleep 20", Dir: work, Port: pref})
+	if err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	if st.Port != pref {
+		t.Fatalf("port = %d, want the declared %d", st.Port, pref)
 	}
 }
