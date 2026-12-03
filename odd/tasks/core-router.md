@@ -43,10 +43,10 @@ migración manual y sin reescribir los archivos.
 
 | ID | Specs | Ruta | Estado | Evidencia |
 |----|-------|------|--------|-----------|
-| T1 | S2, S3, S4 | inline | done | `internal/router` + tests, WS test verde |
-| T2 | S6 | inline | done | `internal/config` + tests |
-| T3 | S3 | inline | done | `internal/plan` + tests |
-| T4 | S5 | inline | done | `cmd/devstack serve\|routes` |
+| T1 | S2, S3, S4 | inline | done | `fe2cbf7` · WS test verde |
+| T2 | S6 | inline | done | `fe2cbf7` · config tests |
+| T3 | S3 | inline | done | `fe2cbf7` · plan tests |
+| T4 | S5 | inline | done | `fe2cbf7` · `serve\|routes` |
 | T5 | S1 | — | pending | supervisor de procesos + allocator de puertos |
 | T6 | S3 | — | pending | resolver worktree por cwd (`git worktree list` + branch) |
 | T7 | S5 | — | pending | MCP stdio |
