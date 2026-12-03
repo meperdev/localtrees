@@ -64,6 +64,12 @@ func run(args []string) error {
 		return cmdMCP(args[1:])
 	case "mcp-config":
 		return cmdMCPConfig()
+	case "ui":
+		return cmdUI(args[1:])
+	case "switch", "sw":
+		return cmdSwitch(args[1:])
+	case "bar":
+		return cmdBar(args[1:])
 	case "version", "-v", "--version":
 		fmt.Println("devstack", version)
 		return nil
@@ -87,10 +93,17 @@ func usage() {
   devstack open     [--path DIR]                     levanta y abre el navegador
   devstack routes   [--json]                         tabla de rutas viva
   devstack logs     [--path DIR] [--service id] [--lines N]
+  devstack ui                                        abre el dashboard
+  devstack switch   [--list] [--print]               rota entre worktrees vivos
+  devstack bar      [--format plain|waybar|json]     salida para la barra
   devstack mcp                                       servidor MCP por stdio
   devstack mcp-config                                snippets para registrar el MCP
   devstack serve    [--port 80] [--bind 127.0.0.1]   el daemon
   devstack version
+
+El dashboard vive en http://devstack.localhost y no depende de ningún
+entorno de escritorio: es la superficie visual primaria. "bar" es un
+adaptador para waybar/polybar/i3blocks, no un requisito.
 
 Cada worktree se publica como <tag>.<proyecto>.localhost y cada servicio como
 <servicio>.<tag>.<proyecto>.localhost, sin puerto en el medio.
@@ -401,7 +414,10 @@ func cmdOpen(args []string) error {
 		return fmt.Errorf("%s no expone ninguna URL", inst.Project)
 	}
 	fmt.Println(inst.URL)
-	return openBrowser(inst.URL)
+	if err := tryOpen(inst.URL); err != nil {
+		fmt.Fprintf(os.Stderr, "devstack: abrí la URL a mano (%v)\n", err)
+	}
+	return nil
 }
 
 func cmdRoutes(args []string) error {
@@ -489,19 +505,6 @@ func publicURL(host string, port int) string {
 		return "http://" + host
 	}
 	return "http://" + host + ":" + strconv.Itoa(port)
-}
-
-func openBrowser(u string) error {
-	if _, err := exec.LookPath("xdg-open"); err != nil {
-		return fmt.Errorf("no encuentro xdg-open; abrí %s a mano", u)
-	}
-	cmd := exec.Command("xdg-open", u)
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	return cmd.Process.Release()
 }
 
 type stringList []string

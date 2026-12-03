@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>devstack</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #fbfbfa;
+    --surface: #ffffff;
+    --line: #e2e5e9;
+    --line-strong: #c9ced6;
+    --ink: #14171b;
+    --muted: #5b6472;
+    --link: #1f5fbf;
+    --ok: #17784f;
+    --warn: #8a5b00;
+    --off: #68707e;
+    --ok-bg: #e6f4ec;
+    --warn-bg: #fbf0d9;
+    --off-bg: #eef0f3;
+    --focus: #1f5fbf;
+    --radius: 6px;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216;
+      --surface: #151a20;
+      --line: #242b34;
+      --line-strong: #333c48;
+      --ink: #e7ebf0;
+      --muted: #98a2b3;
+      --link: #8fb8ff;
+      --ok: #66d19e;
+      --warn: #e3b341;
+      --off: #7c8797;
+      --ok-bg: #12271f;
+      --warn-bg: #2a2415;
+      --off-bg: #1a1f26;
+      --focus: #8fb8ff;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: var(--link); color: var(--bg); }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
+
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    padding: 22px 28px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 {
+    margin: 0;
+    font: 600 15px/1.2 var(--mono);
+    letter-spacing: -0.01em;
+  }
+  header .addr {
+    font: 12px/1.4 var(--mono);
+    color: var(--muted);
+  }
+  header .count {
+    margin-left: auto;
+    font: 12px/1.4 var(--mono);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  main { padding: 8px 28px 64px; max-width: 1080px; }
+
+  .banner {
+    margin: 16px 0 0;
+    padding: 10px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    background: var(--warn-bg);
+    color: var(--ink);
+    font-size: 13px;
+  }
+  .banner[hidden] { display: none; }
+  .banner strong { font-weight: 600; }
+
+  .empty {
+    margin: 48px 0;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .empty code {
+    font: 12px/1.5 var(--mono);
+    background: var(--off-bg);
+    padding: 2px 6px;
+    border-radius: 4px;
+    color: var(--ink);
+  }
+
+  section.project { margin-top: 30px; }
+  section.project > .head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding-bottom: 6px;
+  }
+  section.project > .head h2 {
+    margin: 0;
+    font: 600 13px/1.3 var(--mono);
+    letter-spacing: 0.02em;
+  }
+  section.project > .head .path {
+    font: 12px/1.4 var(--mono);
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .wt {
+    border-top: 1px solid var(--line);
+  }
+  .wt:last-child { border-bottom: 1px solid var(--line); }
+  .wt > .row {
+    display: grid;
+    grid-template-columns: minmax(120px, 1fr) minmax(0, 1.4fr) auto;
+    gap: 4px 18px;
+    align-items: center;
+    padding: 12px 0;
+  }
+  .wt .who { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .wt .tag {
+    font: 600 13px/1.3 var(--mono);
+    color: var(--ink);
+  }
+  .wt .branch {
+    font: 11px/1.4 var(--mono);
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .addrline { min-width: 0; }
+  .addrline a {
+    font: 13px/1.4 var(--mono);
+    color: var(--link);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+  .addrline a:hover { text-decoration: underline; }
+  .addrline .scheme { color: var(--muted); }
+
+  .actions { display: flex; gap: 6px; align-items: center; }
+  button {
+    font: 500 12px/1 var(--sans);
+    color: var(--ink);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    padding: 7px 10px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--ink); }
+  button:disabled { opacity: 0.45; cursor: default; border-color: var(--line); }
+  button.link {
+    border: 0;
+    background: none;
+    color: var(--muted);
+    padding: 7px 4px;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  button.link:hover { color: var(--ink); }
+
+  .services {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    padding: 2px 0 12px;
+  }
+  .svc {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font: 12px/1.4 var(--mono);
+    color: var(--muted);
+  }
+  .svc .name { color: var(--ink); }
+  .svc .port { font-variant-numeric: tabular-nums; }
+  .svc .url { color: var(--link); text-decoration: none; }
+  .svc .url:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .svc button.link { padding: 0; font: inherit; }
+
+  .dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--off);
+    flex: none;
+    box-shadow: 0 0 0 3px var(--off-bg);
+  }
+  .dot.up { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+  .dot.starting {
+    background: var(--warn);
+    box-shadow: 0 0 0 3px var(--warn-bg);
+    animation: pulse 1.8s ease-in-out infinite;
+  }
+  .dot.external { background: var(--muted); box-shadow: 0 0 0 3px var(--off-bg); }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+
+  pre.log {
+    grid-column: 1 / -1;
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    max-height: 260px;
+    overflow: auto;
+    background: var(--off-bg);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    font: 11.5px/1.5 var(--mono);
+    color: var(--ink);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .hint {
+    margin-top: 44px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .hint code { font: 11.5px/1.5 var(--mono); color: var(--ink); }
+
+  .rise { animation: rise 240ms cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--i) * 26ms); }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .rise { animation: none; }
+    .dot.starting { animation: none; }
+  }
+
+  @media (max-width: 720px) {
+    header, main { padding-left: 16px; padding-right: 16px; }
+    .wt > .row { grid-template-columns: 1fr; gap: 8px; }
+    .actions { flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>devstack</h1>
+  <span class="addr" id="addr">devstack.localhost</span>
+  <span class="count" id="count">—</span>
+</header>
+<main>
+  <div class="banner" id="banner" hidden></div>
+  <div class="empty" id="empty">
+    Cargando…
+  </div>
+  <div id="list" aria-live="polite"></div>
+  <p class="hint">
+    Todo se resuelve por hostname: los puertos son internos.
+    En una terminal, <code>devstack up</code> levanta el worktree donde estás parado.
+  </p>
+  <noscript><p class="banner">Este panel necesita JavaScript para leer la API del daemon.</p></noscript>
+</main>
+<script>
+(() => {
+  const list = document.getElementById('list');
+  const empty = document.getElementById('empty');
+  const count = document.getElementById('count');
+  const banner = document.getElementById('banner');
+  const addr = document.getElementById('addr');
+
+  let last = '';
+  let busy = false;
+
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+
+  const splitURL = (u) => {
+    try {
+      const x = new URL(u);
+      return { scheme: x.protocol + '//', host: x.host };
+    } catch { return { scheme: '', host: u }; }
+  };
+
+  const stateClass = (s) => (['up', 'starting', 'external'].includes(s) ? s : 'off');
+
+  const countUp = (inst) => inst.services.filter((s) => s.state === 'up' || s.state === 'external').length;
+
+  function render(data) {
+    const sig = JSON.stringify(data);
+    if (sig === last) return;
+    last = sig;
+
+    const all = data.filter((i) => i.services.some((s) => s.url));
+    const up = all.reduce((n, i) => n + countUp(i), 0);
+    count.textContent = all.length
+      ? `${up} servicio${up === 1 ? '' : 's'} arriba · ${all.length} worktree${all.length === 1 ? '' : 's'}`
+      : '—';
+
+    if (!all.length) {
+      list.innerHTML = '';
+      empty.hidden = false;
+      empty.innerHTML = 'Nada levantado todavía. Corré <code>devstack up</code> en el worktree que querés ver.';
+      return;
+    }
+    empty.hidden = true;
+
+    const byProject = new Map();
+    for (const inst of all) {
+      if (!byProject.has(inst.project)) byProject.set(inst.project, []);
+      byProject.get(inst.project).push(inst);
+    }
+
+    let block = 0;
+    let html = '';
+    for (const [project, instances] of byProject) {
+      html += `<section class="project">
+        <div class="head">
+          <h2>${esc(project)}</h2>
+          <span class="path" title="${esc(instances[0].repo)}">${esc(instances[0].repo)}</span>
+        </div>`;
+
+      for (const inst of instances) {
+        const tag = inst.worktree || 'main';
+        const name = inst.url ? splitURL(inst.url) : null;
+        const anyUp = inst.services.some((s) => s.state === 'up');
+        const anyDown = inst.services.some((s) => s.managed && s.state === 'down');
+
+        html += `<div class="wt rise" style="--i:${block++}">
+          <div class="row">
+            <div class="who">
+              <span class="tag">${esc(tag)}</span>
+              <span class="branch">${esc(inst.branch || 'worktree base')}</span>
+            </div>
+            <div class="addrline">${name
+              ? `<a href="${esc(inst.url)}"><span class="scheme">${esc(name.scheme)}</span>${esc(name.host)}</a>`
+              : '<span class="branch">sin URL</span>'}</div>
+            <div class="actions">
+              ${name ? `<button data-act="open" data-url="${esc(inst.url)}">Abrir</button>` : ''}
+              ${anyDown ? `<button data-act="up" data-path="${esc(inst.dir)}">Levantar</button>` : ''}
+              ${anyUp ? `<button data-act="down" data-path="${esc(inst.dir)}">Bajar</button>` : ''}
+            </div>
+          </div>
+          <div class="services">`;
+
+        for (const svc of inst.services) {
+          const u = svc.url ? splitURL(svc.url) : null;
+          html += `<span class="svc">
+            <span class="dot ${stateClass(svc.state)}" aria-hidden="true"></span>
+            <span class="name">${esc(svc.id)}</span>
+            ${svc.port ? `<span class="port">:${svc.port}</span>` : ''}
+            <span>${esc(svc.state)}</span>
+            ${u ? `<a class="url" href="${esc(svc.url)}">${esc(u.host)}</a>` : ''}
+            ${svc.managed ? `<button class="link" data-act="logs" data-path="${esc(inst.dir)}" data-svc="${esc(svc.id)}">logs</button>` : ''}
+          </span>`;
+        }
+
+        html += `</div><pre class="log" hidden></pre></div>`;
+      }
+      html += `</section>`;
+    }
+    list.innerHTML = html;
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('/api/instances', { headers: { accept: 'application/json' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      banner.hidden = true;
+      render(data || []);
+    } catch (err) {
+      banner.hidden = false;
+      banner.innerHTML = `<strong>El daemon no responde.</strong> ${esc(err.message)}. Reintentando…`;
+    }
+  }
+
+  async function act(button) {
+    if (busy) return;
+    const { act, path, svc, url } = button.dataset;
+    if (act === 'open') { window.open(url, '_blank', 'noopener'); return; }
+
+    if (act === 'logs') {
+      const pre = button.closest('.wt').querySelector('pre.log');
+      if (!pre.hidden) { pre.hidden = true; return; }
+      busy = true;
+      try {
+        const q = new URLSearchParams({ path, service: svc, lines: '120' });
+        const res = await fetch(`/api/logs?${q}`);
+        const body = await res.json();
+        pre.textContent = body.log || body.error || 'sin salida';
+        pre.hidden = false;
+      } catch (err) {
+        pre.textContent = String(err);
+        pre.hidden = false;
+      } finally { busy = false; }
+      return;
+    }
+
+    busy = true;
+    button.disabled = true;
+    try {
+      const endpoint = act === 'up' ? '/api/up' : '/api/down';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path })
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      last = '';
+      await load();
+    } catch (err) {
+      banner.hidden = false;
+      banner.textContent = String(err.message || err);
+    } finally {
+      busy = false;
+      button.disabled = false;
+    }
+  }
+
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-act]');
+    if (b) act(b);
+  });
+
+  addr.textContent = location.host;
+  load();
+  setInterval(() => { if (!document.hidden) load(); }, 2000);
+})();
+</script>
+</body>
+</html>

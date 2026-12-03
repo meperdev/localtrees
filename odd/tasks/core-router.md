@@ -51,6 +51,23 @@ El proxy escucha en :80 para que la URL sea `http://<host>` sin puerto. Requiere
 `setcap cap_net_bind_service=+ep` una sola vez; sin el cap, el daemon explica el
 comando exacto y sugiere `--port 7080`.
 
+**S9 — Panel visual agnóstico del escritorio.**
+El dashboard se sirve desde el propio daemon en `http://devstack.localhost`, con
+un solo HTML embebido, sin CDN, sin fuentes remotas, sin build step y con CSP
+`default-src 'none'`. No depende de Omarchy, waybar, Hyprland ni de ningún
+display: si hay un navegador, hay panel.
+Quote: "piensa en lo visual fuera de Omarchy" (L13).
+
+**S10 — `devstack switch` sin dependencias duras.**
+Rota entre worktrees con URL usando `fzf` cuando existe, y una lista numerada
+por stdin cuando no. Sin TTY y sin fzf falla explicando el camino
+(`--list`). Nunca asume un selector gráfico.
+
+**S11 — `bar` es adaptador, no requisito.**
+`devstack bar --format plain|waybar|json` emite texto o JSON de barra. Cualquier
+barra (waybar, polybar, i3blocks, la de Omarchy) lo consume; el core no sabe que
+existen.
+
 ## Tasks
 
 | ID | Specs | Ruta | Estado | Evidencia |
@@ -63,8 +80,10 @@ comando exacto y sugiere `--port 7080`.
 | T6 | S3 | inline | done | `c4ff6fe` · `internal/worktree` |
 | T7 | S5, S7 | inline | done | `internal/mcp` · `c4ff6fe` 
 | T8 | S8 | inline | done | `c4ff6fe` · :80 con setcap |
-| T9 | S5 | — | pending | widget de barra / `devstack switch` |
-| T10 | S1 | — | pending | tareas declaradas (seed, migrate) |
+| T9 | S9 | inline | done | `internal/ui` · dashboard en `devstack.localhost` |
+| T10 | S10 | inline | done | `devstack switch` con fzf y fallback |
+| T11 | S11 | inline | done | `devstack bar --format` |
+| T12 | S1 | — | pending | tareas declaradas (seed, migrate) |
 
 ## Log
 
@@ -131,3 +150,26 @@ uno asignó :22022 y :21579, publicó `e2erepo.localhost` y
 **L12** — verificación MCP: `initialize` → `tools/list` (7 tools) →
 `devstack_url` desde el cwd del worktree `fix/login` devolvió
 `http://fix-login.e2erepo.localhost`, sin que el cliente eligiera nada.
+
+**L13** — restricción de producto, verbatim: "las dos y una cosa. Piensa en lo
+visual fuera de Omarchy porque mi intencion es que esto se vuelva una
+herramienta independiente".
+
+**L14** — decisión de arquitectura visual: la superficie primaria es un
+dashboard servido por el daemon en `devstack.localhost`, embebido con
+`go:embed` (un solo binario, sin CDN, CSP `default-src 'none'`). La barra queda
+como adaptador `devstack bar`, porque atar el visual a waybar/Omarchy sería
+volver a la dependencia que el usuario quiere sacarse. `switch` no asume fzf:
+lo usa si está, si no pide un número por stdin.
+
+**L15** — verificación visual sin display: no hay navegador en esta máquina
+(`XDG_SESSION_TYPE=tty`, sin xdg-open ni fzf), así que no afirmo haber visto el
+render. Verificado por evidencia medible: HTML servido 200 con CSP correcta,
+`/api/instances` devolviendo los dos worktrees, proxy intacto, tags balanceados
+y contraste WCAG calculado (mínimo 4.82:1 en texto, 3.8→4.82 en el gris del
+punto de estado). El detector de Impeccable devolvió vacío para HTML embebido;
+no se toma como validación.
+
+**L16** — verificación CLI: `switch --list` lista los dos worktrees con 1/1
+servicios; sin TTY ni fzf falla con la instrucción correcta; `bar --format
+waybar` emite `{"text":"dev 2","class":"up"}`.

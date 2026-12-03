@@ -38,6 +38,28 @@ agente es el worktree que se levanta.
 
 Puerto 80 por defecto; `--port 7080` si no querés el cap.
 
+## Visual
+
+El panel vive en el propio daemon:
+
+```
+http://devstack.localhost
+```
+
+Lista cada proyecto, cada worktree y cada servicio con su hostname, y permite
+abrir, levantar, bajar y ver logs desde el navegador. Un solo HTML embebido:
+sin CDN, sin fuentes remotas, sin build step. **No depende de Omarchy, waybar
+ni de ningún display.**
+
+```
+devstack ui                      # abre el panel
+devstack switch [--list] [--print]   # rota entre worktrees vivos
+devstack bar --format waybar     # adaptador para tu barra
+```
+
+`switch` usa `fzf` si está; si no, lista numerada por stdin. `bar` emite
+`plain`, `waybar` o `json`: el core no sabe qué barra tenés.
+
 ## MCP
 
 ```
@@ -73,7 +95,9 @@ ni interfaz gráfica.
 - [x] Daemon con API JSON sobre socket unix
 - [x] CLI (`up`, `down`, `open`, `url`, `status`, `routes`, `logs`)
 - [x] MCP stdio
-- [ ] Widget de barra
+- [x] Dashboard embebido en `devstack.localhost`
+- [x] `switch` con fzf y fallback numerado
+- [x] `bar` como adaptador (plain/waybar/json)
 - [ ] Tareas declaradas (seed, migrate)
 
 Detalle y evidencia: `odd/tasks/core-router.md`.

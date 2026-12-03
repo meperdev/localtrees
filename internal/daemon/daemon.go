@@ -19,6 +19,7 @@ import (
 	"devstack/internal/ports"
 	"devstack/internal/router"
 	"devstack/internal/supervisor"
+	"devstack/internal/ui"
 	"devstack/internal/worktree"
 )
 
@@ -73,13 +74,26 @@ func emptyTable() *router.Table {
 	return t
 }
 
+// DashboardHost is the hostname that serves the control panel instead of a
+// proxied backend.
+const DashboardHost = "devstack.localhost"
+
 // Handler is the proxy. Unknown hosts get the router's 404.
 //
 // The table is swapped on every rebuild, so the handler must resolve it per
 // request: capturing a snapshot here would freeze the routes at boot.
 func (d *Daemon) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d.table.Load().Handler().ServeHTTP(w, r)
+	})
+	dash := ui.Handler(d.API())
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if router.NormalizeHost(r.Host) == DashboardHost {
+			dash.ServeHTTP(w, r)
+			return
+		}
+		proxy.ServeHTTP(w, r)
 	})
 }
 
