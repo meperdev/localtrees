@@ -22,7 +22,7 @@ Quote: "una herramienta ya como que desligada a Bash", "un core por detrás",
 Cada proyecto se publica como `<proyecto>.localhost` y cada servicio como
 `<servicio>.<proyecto>.localhost`. Un worktree agrega su tag delante:
 `<tag>.<proyecto>.localhost`. El puerto backend nunca es parte de la identidad
-pública; el allocator lo asigna y el router lo oculta.
+pública: el allocator lo asigna, el router lo oculta.
 Quote: "rotar entre el localhost con un comando" (L1).
 
 **S4 — WebSocket passthrough.**
@@ -30,14 +30,26 @@ El proxy debe reenviar el upgrade 101 sin bufferizar ni reescribir el
 handshake. Sin esto no hay HMR de Vite ni de Next, y todo dev server parece
 roto. (Derivado de S3, no pedido literalmente.)
 
-**S5 — CLI y MCP comparten la tabla.**
-`devstack routes` y el futuro MCP leen la misma tabla de rutas; el MCP resuelve
-la URL por cwd de la sesión, así el agente no elige puerto.
+**S5 — CLI y MCP comparten el core.**
+CLI y MCP son clientes del mismo daemon por socket unix; ninguno reimplementa
+resolución de proyecto ni ruteo. El MCP resuelve por cwd de la sesión, así el
+agente no elige puerto.
 Quote: "decirle a la idea que use el msp [MCP]" (L1).
 
 **S6 — Compatibilidad de entrada.**
 Lee `~/.config/devstack/*.json` tal como los escribe el CLI bash actual. Sin
-migración manual y sin reescribir los archivos.
+migración manual y sin reescribir los archivos. Un proyecto roto no tumba al
+daemon.
+
+**S7 — MCP por stdio, un solo transporte.**
+Servidor MCP JSON-RPC 2.0 por stdio, sin red ni puerto: el transporte que
+opencode, Claude Code, Codex y Pi soportan sin plugins. Registro literal que
+`gentle-ai sync` preserva.
+
+**S8 — Puerto 80 por defecto.**
+El proxy escucha en :80 para que la URL sea `http://<host>` sin puerto. Requiere
+`setcap cap_net_bind_service=+ep` una sola vez; sin el cap, el daemon explica el
+comando exacto y sugiere `--port 7080`.
 
 ## Tasks
 
@@ -45,12 +57,14 @@ migración manual y sin reescribir los archivos.
 |----|-------|------|--------|-----------|
 | T1 | S2, S3, S4 | inline | done | `fe2cbf7` · WS test verde |
 | T2 | S6 | inline | done | `fe2cbf7` · config tests |
-| T3 | S3 | inline | done | `fe2cbf7` · plan tests |
+| T3 | S3 | inline | done | derivación de hosts movida a `internal/daemon` (L9) |
 | T4 | S5 | inline | done | `fe2cbf7` · `serve\|routes` |
-| T5 | S1 | — | pending | supervisor de procesos + allocator de puertos |
-| T6 | S3 | — | pending | resolver worktree por cwd (`git worktree list` + branch) |
-| T7 | S5 | — | pending | MCP stdio |
-| T8 | S5 | — | pending | `open` + widget de barra |
+| T5 | S1 | inline | done | allocator + supervisor + API |
+| T6 | S3 | inline | done | `internal/worktree` |
+| T7 | S5, S7 | inline | done | `internal/mcp` |
+| T8 | S8 | inline | done | :80 con setcap verificado |
+| T9 | S5 | — | pending | widget de barra / `devstack switch` |
+| T10 | S1 | — | pending | tareas declaradas (seed, migrate) |
 
 ## Log
 
@@ -75,26 +89,45 @@ migración manual y sin reescribir los archivos.
 
 **L2** — alcance, verbatim: "solo ruteo y procesos".
 
-**L3** — decisión de diseño: se descarta Rust. Go gana porque
-`net/http/httputil.ReverseProxy` es stdlib (el core del router son ~150 líneas),
-la supervisión de procesos es natural y el binario estático satisface S2 sin
-toolchain en runtime. Rust sólo ganaría si el costo por request importara, y
-acá el tráfico es de desarrollo local.
+**L3** — decisión: se descarta Rust. Go gana porque
+`net/http/httputil.ReverseProxy` es stdlib, la supervisión de procesos es
+natural y el binario estático satisface S2 sin toolchain en runtime.
 
 **L4** — evidencia de arranque: Go no estaba instalado (ni Rust). Se instaló
-Go 1.27.4 desde el tarball oficial en `/usr/local/go`, symlinks en
-`/usr/local/bin`. Reversible, sin tocar paquetes del sistema.
+Go 1.27.4 desde el tarball oficial en `/usr/local/go`.
 
 **L5** — evidencia: `git worktree list` sobre los 9 repos dio exactamente un
-worktree cada uno. El escenario de paralelismo todavía no existe en disco; el
-ruteo se diseña igual porque no depende de cuántos worktrees haya.
+worktree cada uno. El escenario de paralelismo todavía no existe en disco.
 
 **L6** — decisión: se reescribe `Host` a `target.Host` en el proxy. Vite 5+
-bloquea hosts desconocidos (`server.allowedHosts`) y devolvería 403 con el
-hostname público. El host original queda en `X-Forwarded-Host` y
-`X-Devstack-Host`.
+bloquea hosts desconocidos (`server.allowedHosts`). El host original queda en
+`X-Forwarded-Host` y `X-Devstack-Host`.
 
-**L7** — verificación T1-T4: `go vet ./...` limpio, `go test ./...` verde
-(incluye upgrade WebSocket real sobre TCP), binario estático de 11M,
-`devstack routes` contra `~/.config/devstack` real produce 20 rutas de los 7
-proyectos, y `curl -H "Host: meperpos.localhost"` devuelve el backend :3003.
+**L7** — verificación T1-T4: `go vet` limpio, tests verdes, binario estático,
+20 rutas sobre la config real, `curl -H "Host: meperpos.localhost"` devuelve el
+backend :3003.
+
+**L8** — decisión: los servicios con `cmd` son *managed* (puerto asignado por el
+allocator); los servicios sin `cmd` son *external* y se rutean con su `url`
+declarada. Un servicio sin URL no se rutea: publicar un hostname que nadie
+atiende es peor que un 404.
+
+**L9** — refactor: `internal/plan` se elimina. La derivación de hostnames vive
+en `internal/daemon`, único lugar que conoce worktrees vivos. Dos fuentes de
+verdad era el riesgo real, no el tamaño del paquete.
+
+**L10** — bug encontrado y corregido: `d.Handler()` evaluaba la tabla una sola
+vez al construir el `http.Server`, así que el proxy servía la tabla vacía del
+arranque mientras `/api/routes` mostraba las rutas reales. Fix: resolver la
+tabla por request. Regresión cubierta por
+`TestHandlerSeesRoutesBuiltAfterConstruction`.
+
+**L11** — verificación end-to-end: repo temporal con dos worktrees (`main` y
+`fix/login`), ambos con `python3 -m http.server $PORT`. `devstack up` en cada
+uno asignó :22022 y :21579, publicó `e2erepo.localhost` y
+`fix-login.e2erepo.localhost`, y `curl -H Host:` devolvió "SOY MAIN" y
+"SOY FIX-LOGIN" respectivamente. Pedido por IP sin Host: 404.
+
+**L12** — verificación MCP: `initialize` → `tools/list` (7 tools) →
+`devstack_url` desde el cwd del worktree `fix/login` devolvió
+`http://fix-login.e2erepo.localhost`, sin que el cliente eligiera nada.

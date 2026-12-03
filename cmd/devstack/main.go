@@ -1,7 +1,8 @@
 // Command devstack is the user-facing entrypoint for devstackd.
 //
-// It is one static binary with no runtime dependencies: no bash, no jq, no
-// node. The daemon owns the route table and the proxy; the CLI only reads it.
+// One static binary, no runtime dependencies. The daemon owns the route table,
+// the port leases and the processes; the CLI and the MCP server are thin
+// clients of its unix socket.
 package main
 
 import (
@@ -13,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -20,12 +22,12 @@ import (
 	"syscall"
 	"time"
 
-	"devstack/internal/config"
-	"devstack/internal/plan"
-	"devstack/internal/router"
+	"devstack/internal/client"
+	"devstack/internal/daemon"
+	"devstack/internal/mcp"
 )
 
-const version = "0.1.0-dev"
+const version = "0.2.0-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -39,12 +41,29 @@ func run(args []string) error {
 		usage()
 		return nil
 	}
-
 	switch args[0] {
 	case "serve":
 		return cmdServe(args[1:])
+	case "up":
+		return cmdUp(args[1:])
+	case "down":
+		return cmdDown(args[1:])
+	case "status":
+		return cmdStatus(args[1:])
+	case "resolve":
+		return cmdResolve(args[1:])
 	case "routes":
 		return cmdRoutes(args[1:])
+	case "url":
+		return cmdURL(args[1:])
+	case "open":
+		return cmdOpen(args[1:])
+	case "logs":
+		return cmdLogs(args[1:])
+	case "mcp":
+		return cmdMCP(args[1:])
+	case "mcp-config":
+		return cmdMCPConfig()
 	case "version", "-v", "--version":
 		fmt.Println("devstack", version)
 		return nil
@@ -52,10 +71,6 @@ func run(args []string) error {
 		usage()
 		return nil
 	default:
-		if strings.HasPrefix(args[0], "-") {
-			usage()
-			return fmt.Errorf("comando desconocido: %s", args[0])
-		}
 		usage()
 		return fmt.Errorf("comando desconocido: %s", args[0])
 	}
@@ -64,25 +79,43 @@ func run(args []string) error {
 func usage() {
 	fmt.Print(`devstack — ruteo local por hostname para worktrees en paralelo
 
-  devstack serve   [--bind 127.0.0.1] [--port 7080] [--config DIR]
-                   [--project ID] [--worktree TAG]
-  devstack routes  [--config DIR] [--project ID] [--worktree TAG] [--json]
+  devstack up       [--path DIR] [--service id]...   levanta el stack del worktree
+  devstack down     [--path DIR]                     lo baja
+  devstack status   [--path DIR] [--json]            estado por servicio
+  devstack resolve  [--path DIR] [--json]            proyecto + worktree + URLs
+  devstack url      [--path DIR] [--service id]      la URL de esta sesión
+  devstack open     [--path DIR]                     levanta y abre el navegador
+  devstack routes   [--json]                         tabla de rutas viva
+  devstack logs     [--path DIR] [--service id] [--lines N]
+  devstack mcp                                       servidor MCP por stdio
+  devstack mcp-config                                snippets para registrar el MCP
+  devstack serve    [--port 80] [--bind 127.0.0.1]   el daemon
   devstack version
 
-Cada proyecto declarado en <config>/<id>.json queda publicado como
-http://<id>.localhost:<port> y cada servicio como
-http://<servicio>.<id>.localhost:<port>. Con --worktree TAG el tag entra
-delante del proyecto: http://<tag>.<id>.localhost:<port>.
-
-Variables: DEVDATA_CONFIG (directorio de configs)
+Cada worktree se publica como <tag>.<proyecto>.localhost y cada servicio como
+<servicio>.<tag>.<proyecto>.localhost, sin puerto en el medio.
 `)
 }
 
-// configDir resolves the config directory: flag, then DEVDATA_CONFIG, then the
-// same default the bash CLI uses.
-func configDir(flagValue string) string {
-	if flagValue != "" {
-		return flagValue
+// --- shared plumbing ------------------------------------------------------
+
+type common struct {
+	config string
+	port   int
+	path   string
+	json   bool
+}
+
+func addCommon(fs *flag.FlagSet, c *common) {
+	fs.StringVar(&c.config, "config", "", "directorio de configs")
+	fs.IntVar(&c.port, "port", 80, "puerto del proxy")
+	fs.StringVar(&c.path, "path", "", "ruta dentro del worktree (default: cwd)")
+	fs.BoolVar(&c.json, "json", false, "salida JSON")
+}
+
+func (c *common) configDir() string {
+	if c.config != "" {
+		return c.config
 	}
 	if env := os.Getenv("DEVDATA_CONFIG"); env != "" {
 		return env
@@ -98,131 +131,566 @@ func configDir(flagValue string) string {
 	return filepath.Join(base, "devstack")
 }
 
-func loadTable(configFlag, project, worktree string) (*router.Table, *config.Store, error) {
-	dir := configDir(configFlag)
-	store, problems, err := config.LoadDir(dir)
-	if err != nil {
-		return nil, nil, err
+func (c *common) targetPath() (string, error) {
+	if c.path != "" {
+		abs, err := filepath.Abs(c.path)
+		if err != nil {
+			return "", err
+		}
+		return abs, nil
 	}
-	for _, p := range problems {
-		fmt.Fprintf(os.Stderr, "devstack: aviso: %v\n", p)
-	}
-
-	selected, err := store.Selected(project)
-	if err != nil {
-		return nil, store, err
-	}
-
-	table, err := router.NewTable(plan.Build(selected, worktree))
-	if err != nil {
-		return nil, store, err
-	}
-	return table, store, nil
+	return os.Getwd()
 }
 
-func cmdRoutes(args []string) error {
-	fs := flag.NewFlagSet("routes", flag.ExitOnError)
-	configFlag := fs.String("config", "", "directorio de configs")
-	project := fs.String("project", "", "solo este proyecto")
-	worktree := fs.String("worktree", "", "tag de worktree")
-	asJSON := fs.Bool("json", false, "salida JSON")
-	port := fs.Int("port", 7080, "puerto que se usa al imprimir las URLs")
-	if err := fs.Parse(args); err != nil {
-		return err
+func runtimeDir() string {
+	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
+		return filepath.Join(base, "devstack")
 	}
-
-	table, _, err := loadTable(*configFlag, *project, *worktree)
-	if err != nil {
-		return err
-	}
-
-	if *asJSON {
-		type routeOut struct {
-			router.Route
-			URL string `json:"url"`
-		}
-		out := make([]routeOut, 0)
-		for _, r := range table.Routes() {
-			out = append(out, routeOut{Route: r, URL: publicURL(r.Host, *port)})
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(out)
-	}
-
-	if len(table.Routes()) == 0 {
-		fmt.Println("sin rutas: ningún proyecto declara un servicio con url o puerto")
-		return nil
-	}
-	for _, r := range table.Routes() {
-		fmt.Printf("%-44s -> %s\n", publicURL(r.Host, *port), r.Target)
-	}
-	return nil
+	return filepath.Join(os.TempDir(), "devstack-"+strconv.Itoa(os.Getuid()))
 }
+
+func socketPath() string { return filepath.Join(runtimeDir(), "devstackd.sock") }
+
+// ensureDaemon starts `devstack serve` detached when nobody answers, so every
+// command works on a cold machine without the user managing a background job.
+func ensureDaemon(c *common) (*client.Client, error) {
+	cl := client.New(socketPath())
+	if cl.Health() == nil {
+		return cl, nil
+	}
+
+	if err := os.MkdirAll(runtimeDir(), 0o755); err != nil {
+		return nil, err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	logPath := filepath.Join(runtimeDir(), "daemon.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command(exe, "serve", "--config", c.configDir(), "--port", strconv.Itoa(c.port))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdin = nil
+	cmd.Stdout = f
+	cmd.Stderr = f
+	if err := cmd.Start(); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("arrancar el daemon: %w", err)
+	}
+	f.Close()
+	_ = cmd.Process.Release()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.New(socketPath()).Health() == nil {
+			return cl, nil
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("el daemon no respondió; mirá %s", logPath)
+}
+
+// --- commands -------------------------------------------------------------
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	configFlag := fs.String("config", "", "directorio de configs")
-	project := fs.String("project", "", "solo este proyecto")
-	worktree := fs.String("worktree", "", "tag de worktree")
+	var c common
+	addCommon(fs, &c)
 	bind := fs.String("bind", "127.0.0.1", "interfaz de escucha")
-	port := fs.Int("port", 7080, "puerto del proxy")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	table, _, err := loadTable(*configFlag, *project, *worktree)
-	if err != nil {
+	if err := os.MkdirAll(runtimeDir(), 0o755); err != nil {
 		return err
 	}
-	if len(table.Routes()) == 0 {
-		return errors.New("sin rutas: ningún proyecto declara un servicio con url o puerto")
+	sock := socketPath()
+	_ = os.Remove(sock)
+
+	d := daemon.New(c.configDir(), c.port, runtimeDir())
+	if err := d.Rebuild(); err != nil {
+		return err
 	}
 
-	addr := net.JoinHostPort(*bind, strconv.Itoa(*port))
-	ln, err := net.Listen("tcp", addr)
+	proxyLn, err := net.Listen("tcp", net.JoinHostPort(*bind, strconv.Itoa(c.port)))
 	if err != nil {
-		return fmt.Errorf("no puedo escuchar en %s: %w", addr, err)
+		if errors.Is(err, os.ErrPermission) {
+			exe, _ := os.Executable()
+			return fmt.Errorf("no puedo escuchar en :%d.\n  sudo setcap cap_net_bind_service=+ep %s\n  o usá --port 7080", c.port, exe)
+		}
+		return err
 	}
-
-	printBanner(table.Routes(), *port)
-
-	srv := &http.Server{
-		Handler:           table.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+	apiLn, err := net.Listen("unix", sock)
+	if err != nil {
+		proxyLn.Close()
+		return fmt.Errorf("socket %s: %w", sock, err)
 	}
+	_ = os.Chmod(sock, 0o600)
+
+	proxySrv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	apiSrv := &http.Server{Handler: d.API(), ReadHeaderTimeout: 10 * time.Second}
+
+	fmt.Printf("devstack %s — proxy :%d, socket %s\n", version, c.port, sock)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ln) }()
+	errCh := make(chan error, 2)
+	go func() { errCh <- proxySrv.Serve(proxyLn) }()
+	go func() { errCh <- apiSrv.Serve(apiLn) }()
 
 	select {
 	case err := <-errCh:
-		if errors.Is(err, http.ErrServerClosed) {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+	}
+
+	fmt.Println("devstack: cerrando")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = apiSrv.Shutdown(shutdownCtx)
+	_ = proxySrv.Shutdown(shutdownCtx)
+	_ = os.Remove(sock)
+	return nil
+}
+
+func cmdUp(args []string) error {
+	fs := flag.NewFlagSet("up", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	var services stringList
+	fs.Var(&services, "service", "servicio a levantar (repetible)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+	path, err := c.targetPath()
+	if err != nil {
+		return err
+	}
+
+	inst, err := cl.Up(path, services)
+	if err != nil {
+		return err
+	}
+	printInstance(inst)
+	return nil
+}
+
+func cmdDown(args []string) error {
+	fs := flag.NewFlagSet("down", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+	path, err := c.targetPath()
+	if err != nil {
+		return err
+	}
+	if err := cl.Down(path); err != nil {
+		return err
+	}
+	fmt.Println("devstack: bajado")
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+	path, err := c.targetPath()
+	if err != nil {
+		return err
+	}
+	inst, err := cl.Resolve(path)
+	if err != nil {
+		return err
+	}
+	if c.json {
+		return encode(inst)
+	}
+	printInstance(inst)
+	return nil
+}
+
+func cmdResolve(args []string) error {
+	return cmdStatus(args)
+}
+
+func cmdURL(args []string) error {
+	fs := flag.NewFlagSet("url", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	service := fs.String("service", "", "servicio puntual")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+	path, err := c.targetPath()
+	if err != nil {
+		return err
+	}
+	inst, err := cl.Resolve(path)
+	if err != nil {
+		return err
+	}
+	if *service == "" {
+		if inst.URL == "" {
+			return fmt.Errorf("%s no tiene servicios con URL; corré: devstack up", inst.Project)
+		}
+		fmt.Println(inst.URL)
+		return nil
+	}
+	for _, sv := range inst.Services {
+		if sv.ID == *service {
+			if sv.URL == "" {
+				return fmt.Errorf("%s no está levantado; corré: devstack up --service %s", *service, *service)
+			}
+			fmt.Println(sv.URL)
 			return nil
 		}
+	}
+	return fmt.Errorf("servicio %q no existe en %s", *service, inst.Project)
+}
+
+func cmdOpen(args []string) error {
+	fs := flag.NewFlagSet("open", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	if err := fs.Parse(args); err != nil {
 		return err
-	case <-ctx.Done():
-		fmt.Println("\ndevstack: cerrando")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+	}
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+	path, err := c.targetPath()
+	if err != nil {
+		return err
+	}
+	inst, err := cl.Up(path, nil)
+	if err != nil {
+		return err
+	}
+	if inst.URL == "" {
+		return fmt.Errorf("%s no expone ninguna URL", inst.Project)
+	}
+	fmt.Println(inst.URL)
+	return openBrowser(inst.URL)
+}
+
+func cmdRoutes(args []string) error {
+	fs := flag.NewFlagSet("routes", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+	routes, err := cl.Routes()
+	if err != nil {
+		return err
+	}
+	if c.json {
+		return encode(routes)
+	}
+	if len(routes) == 0 {
+		fmt.Println("sin rutas vivas: corré `devstack up` en algún worktree")
+		return nil
+	}
+	for _, r := range routes {
+		fmt.Printf("%-48s -> %s\n", publicURL(r.Host, c.port), r.Target)
+	}
+	return nil
+}
+
+func cmdLogs(args []string) error {
+	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	service := fs.String("service", "", "servicio")
+	lines := fs.Int("lines", 80, "líneas")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+	path, err := c.targetPath()
+	if err != nil {
+		return err
+	}
+	out, err := cl.Logs(path, *service, *lines)
+	if err != nil {
+		return err
+	}
+	fmt.Println(out)
+	return nil
+}
+
+func printInstance(inst Instance) {
+	label := inst.Project
+	if inst.Worktree != "" {
+		label += " [" + inst.Worktree + "]"
+	}
+	fmt.Printf("%s — %s\n", label, inst.Dir)
+	for _, sv := range inst.Services {
+		state := sv.State
+		if sv.Port > 0 {
+			state += " :" + strconv.Itoa(sv.Port)
+		}
+		fmt.Printf("  %-12s %-10s %s\n", sv.ID, state, sv.URL)
+	}
+	if inst.URL != "" {
+		fmt.Printf("\n  %s\n", inst.URL)
 	}
 }
 
-func printBanner(routes []router.Route, port int) {
-	fmt.Printf("devstack %s — proxy en :%d\n\n", version, port)
-	for _, r := range routes {
-		fmt.Printf("  %-46s -> %s\n", publicURL(r.Host, port), r.Target)
-	}
-	fmt.Println("\nCtrl+C para cerrar")
+// Instance aliases the daemon type so printInstance stays readable.
+type Instance = daemon.Instance
+
+func encode(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func publicURL(host string, port int) string {
 	if port == 80 {
 		return "http://" + host
 	}
-	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+	return "http://" + host + ":" + strconv.Itoa(port)
+}
+
+func openBrowser(u string) error {
+	if _, err := exec.LookPath("xdg-open"); err != nil {
+		return fmt.Errorf("no encuentro xdg-open; abrí %s a mano", u)
+	}
+	cmd := exec.Command("xdg-open", u)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// --- MCP ------------------------------------------------------------------
+
+func cmdMCP(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	var c common
+	addCommon(fs, &c)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cl, err := ensureDaemon(&c)
+	if err != nil {
+		return err
+	}
+
+	srv := &mcp.Server{
+		In:      os.Stdin,
+		Out:     os.Stdout,
+		Version: version,
+		Tools:   mcpTools(),
+		Call:    mcpHandler(cl),
+	}
+	return srv.Serve()
+}
+
+func mcpHandler(cl *client.Client) func(string, json.RawMessage) (string, error) {
+	return func(name string, raw json.RawMessage) (string, error) {
+		var a struct {
+			Path     string   `json:"path"`
+			Service  string   `json:"service"`
+			Services []string `json:"services"`
+			Lines    int      `json:"lines"`
+		}
+		_ = json.Unmarshal(raw, &a)
+
+		path := a.Path
+		if path == "" {
+			wd, err := os.Getwd()
+			if err != nil {
+				return "", err
+			}
+			path = wd
+		}
+
+		switch name {
+		case "devstack_resolve", "devstack_status":
+			inst, err := cl.Resolve(path)
+			if err != nil {
+				return "", err
+			}
+			raw, _ := json.MarshalIndent(inst, "", "  ")
+			return string(raw), nil
+
+		case "devstack_url":
+			inst, err := cl.Resolve(path)
+			if err != nil {
+				return "", err
+			}
+			if a.Service == "" {
+				if inst.URL == "" {
+					return "", fmt.Errorf("%s no tiene URL: corré devstack_up", inst.Project)
+				}
+				return inst.URL, nil
+			}
+			for _, sv := range inst.Services {
+				if sv.ID == a.Service {
+					if sv.URL == "" {
+						return "", fmt.Errorf("%s no está levantado: corré devstack_up", a.Service)
+					}
+					return sv.URL, nil
+				}
+			}
+			return "", fmt.Errorf("servicio %q no existe", a.Service)
+
+		case "devstack_up":
+			inst, err := cl.Up(path, a.Services)
+			if err != nil {
+				return "", err
+			}
+			raw, _ := json.MarshalIndent(inst, "", "  ")
+			return string(raw), nil
+
+		case "devstack_down":
+			if err := cl.Down(path); err != nil {
+				return "", err
+			}
+			return "bajado", nil
+
+		case "devstack_logs":
+			return cl.Logs(path, a.Service, a.Lines)
+
+		case "devstack_routes":
+			routes, err := cl.Routes()
+			if err != nil {
+				return "", err
+			}
+			raw, _ := json.MarshalIndent(routes, "", "  ")
+			return string(raw), nil
+		}
+		return "", fmt.Errorf("tool desconocida: %s", name)
+	}
+}
+
+func mcpTools() []mcp.Tool {
+	pathProp := map[string]any{
+		"type":        "string",
+		"description": "Directorio dentro del worktree. Default: el cwd de esta sesión, que ya es el worktree correcto.",
+	}
+	schema := func(props map[string]any) map[string]any {
+		all := map[string]any{"path": pathProp}
+		for k, v := range props {
+			all[k] = v
+		}
+		return map[string]any{"type": "object", "properties": all}
+	}
+
+	return []mcp.Tool{
+		{
+			Name:        "devstack_resolve",
+			Description: "Resuelve el proyecto y worktree de un directorio y devuelve sus servicios con URLs públicas. Usalo antes de correr cualquier dev server para saber dónde estás parado.",
+			InputSchema: schema(nil),
+		},
+		{
+			Name:        "devstack_url",
+			Description: "La URL pública del worktree actual (o de un servicio puntual). Es la URL que hay que abrir o pasarle al usuario: nunca un puerto.",
+			InputSchema: schema(map[string]any{"service": map[string]any{"type": "string", "description": "id del servicio; omitilo para la URL principal"}}),
+		},
+		{
+			Name:        "devstack_up",
+			Description: "Levanta los servicios del worktree actual con puertos asignados por el core y publica sus hostnames. Idempotente.",
+			InputSchema: schema(map[string]any{"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids a levantar; omitilo para todos"}}),
+		},
+		{
+			Name:        "devstack_down",
+			Description: "Baja todos los servicios del worktree actual. Nunca toca procesos que devstack no arrancó.",
+			InputSchema: schema(nil),
+		},
+		{
+			Name:        "devstack_status",
+			Description: "Estado por servicio del worktree actual: up, starting, down, external, con puerto y URL.",
+			InputSchema: schema(nil),
+		},
+		{
+			Name:        "devstack_logs",
+			Description: "Últimas líneas del log de un servicio, para diagnosticar por qué no arrancó.",
+			InputSchema: schema(map[string]any{
+				"service": map[string]any{"type": "string", "description": "id del servicio"},
+				"lines":   map[string]any{"type": "integer", "description": "cantidad de líneas (default 80)"},
+			}),
+		},
+		{
+			Name:        "devstack_routes",
+			Description: "Tabla de rutas viva: qué hostname responde hoy y a qué target. Sirve para ver los worktrees activos de todos los proyectos.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+	}
+}
+
+func cmdMCPConfig() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	fmt.Printf(`OpenCode (~/.config/opencode/opencode.json):
+
+  "mcp": {
+    "devstack": {
+      "type": "local",
+      "command": [%q, "mcp"],
+      "enabled": true
+    }
+  }
+
+Claude Code / Codex / cualquier cliente MCP stdio:
+
+  command: %s
+  args:    ["mcp"]
+
+Transporte: stdio, JSON-RPC 2.0. Sin red, sin puerto, sin autenticación.
+El servidor arranca el daemon solo si no está corriendo.
+`, exe, exe)
+	return nil
 }
