@@ -248,6 +248,14 @@ no puede correr desde MCP sin TTY.
 en el host del proyecto (`/api` → servicio api) y que el frontend use una URL
 relativa. Host-only no alcanza cuando el cliente llama a un puerto absoluto.
 
+**L28** — documentación para agentes: el `initialize` no mandaba `instructions`,
+así que un cliente nuevo solo veía nombres de tools. Ahora manda un contrato de
+~2.7k (cuándo usar/no usar, secuencia de 3 llamadas, vocabulario de estados,
+reglas duras, playbook de fallas) y `devstack_guide` sirve la guía larga de
+~4.3k (casos de uso, config, tabla de errores, límites). La guía es estática y
+responde sin daemon: si el setup está roto, se puede diagnosticar desde el
+agente.
+
 **L18** — cierre. Estado entregable: `make build` / `make cap` / `make check`,
 sin target `install` a propósito. Pendientes que bloquean el reemplazo del CLI
 bash: servicios docker (el `db` de MeperPOS no se levanta), tareas declaradas, y

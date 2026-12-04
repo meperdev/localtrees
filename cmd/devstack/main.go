@@ -571,6 +571,12 @@ func cmdMCP(args []string) error {
 // leaving the MCP connection broken for the rest of the session.
 func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 	return func(name string, raw json.RawMessage) (string, error) {
+		// The guide is static: it must answer even when the daemon cannot
+		// start, otherwise a broken setup cannot be diagnosed from the agent.
+		if name == "devstack_guide" {
+			return mcp.Guide, nil
+		}
+
 		cl, err := ensureDaemon(c)
 		if err != nil {
 			return "", err
@@ -685,6 +691,11 @@ func mcpTools() []mcp.Tool {
 	}
 
 	return []mcp.Tool{
+		{
+			Name:        "devstack_guide",
+			Description: "Guía operativa completa: modelo de hostnames, secuencias por intención, formato de config, errores frecuentes y límites. Llamala cuando no sepas qué tool usar o cómo diagnosticar; no requiere el daemon.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+		},
 		{
 			Name:        "devstack_resolve",
 			Description: "Resuelve el proyecto y worktree de un directorio y devuelve sus servicios con URLs públicas. Usalo antes de correr cualquier dev server para saber dónde estás parado.",

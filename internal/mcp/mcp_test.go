@@ -124,3 +124,26 @@ func TestPing(t *testing.T) {
 		t.Fatalf("ping response lost the id: %s", out.String())
 	}
 }
+
+func TestInitializeCarriesInstructions(t *testing.T) {
+	in := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}`)
+	var out bytes.Buffer
+	if err := (&Server{In: in, Out: &out}).Serve(); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	var res map[string]any
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	result, _ := res["result"].(map[string]any)
+	text, _ := result["instructions"].(string)
+	if len(text) < 200 {
+		t.Fatalf("instructions missing or too short: %q", text)
+	}
+	for _, want := range []string{"devstack_url", "devstack_logs", "NUNCA"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("instructions do not mention %q", want)
+		}
+	}
+}
