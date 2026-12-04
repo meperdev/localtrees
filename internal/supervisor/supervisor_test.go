@@ -387,3 +387,48 @@ func TestDownThenUpKeepsTheNewLease(t *testing.T) {
 		t.Fatalf("port %d was handed to another key while the second Up still holds it", other)
 	}
 }
+
+func TestLogsArePrivate(t *testing.T) {
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatalf("mkdir logs: %v", err)
+	}
+	key := "p//web"
+	logPath := filepath.Join(logDir, safeName(key)+".log")
+	if err := os.WriteFile(logPath, []byte("previous run\n"), 0o644); err != nil {
+		t.Fatalf("seed log: %v", err)
+	}
+	if err := os.Chmod(logPath, 0o644); err != nil {
+		t.Fatalf("chmod seed log: %v", err)
+	}
+
+	m := New(ports.New(dir), logDir)
+	spec := Spec{
+		Key:     key,
+		Project: "p",
+		Service: "web",
+		Cmd:     "sleep 30",
+		Dir:     t.TempDir(),
+	}
+	t.Cleanup(func() { _ = m.Down(key) })
+
+	if _, err := m.Up(spec); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+
+	fi, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatalf("stat log: %v", err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Fatalf("log mode = %04o, want 0600", got)
+	}
+	di, err := os.Stat(logDir)
+	if err != nil {
+		t.Fatalf("stat log dir: %v", err)
+	}
+	if got := di.Mode().Perm(); got != 0o700 {
+		t.Fatalf("log dir mode = %04o, want 0700", got)
+	}
+}

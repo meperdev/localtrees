@@ -445,7 +445,7 @@
       const endpoint = act === 'up' ? '/api/up' : '/api/down';
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'X-LocalTrees-CSRF': '1' },
         body: JSON.stringify({ path })
       });
       if (!res.ok) {

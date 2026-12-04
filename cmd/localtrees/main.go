@@ -216,7 +216,7 @@ func ensureDaemon(c *common) (*client.Client, error) {
 		}
 	}
 
-	if err := os.MkdirAll(runtimeDir(), 0o755); err != nil {
+	if err := secureDir(runtimeDir()); err != nil {
 		return nil, err
 	}
 	exe, err := os.Executable()
@@ -224,8 +224,13 @@ func ensureDaemon(c *common) (*client.Client, error) {
 		return nil, err
 	}
 	logPath := filepath.Join(runtimeDir(), "daemon.log")
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		return nil, err
+	}
+	// Files created by older versions are 0644; tighten on the next open.
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		return nil, err
 	}
 
@@ -258,11 +263,15 @@ func cmdServe(args []string) error {
 	var c common
 	addCommon(fs, &c)
 	bind := fs.String("bind", "127.0.0.1", "interfaz de escucha")
+	unsafeBind := fs.Bool("unsafe-bind", false, "aceptar un --bind no-loopback (expone la API de control)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if err := checkBind(*bind, *unsafeBind); err != nil {
+		return err
+	}
 
-	if err := os.MkdirAll(runtimeDir(), 0o755); err != nil {
+	if err := secureDir(runtimeDir()); err != nil {
 		return err
 	}
 	sock := socketPath()
@@ -281,12 +290,11 @@ func cmdServe(args []string) error {
 		}
 		return err
 	}
-	apiLn, err := net.Listen("unix", sock)
+	apiLn, err := listenUnix(sock)
 	if err != nil {
 		proxyLn.Close()
 		return fmt.Errorf("socket %s: %w", sock, err)
 	}
-	_ = os.Chmod(sock, 0o600)
 
 	proxySrv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	apiSrv := &http.Server{Handler: d.API(), ReadHeaderTimeout: 10 * time.Second}

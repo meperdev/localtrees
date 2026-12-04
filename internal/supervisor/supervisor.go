@@ -64,7 +64,9 @@ type Manager struct {
 
 // New builds a manager. logDir is where per-service logs are appended.
 func New(alloc *ports.Allocator, logDir string) *Manager {
-	_ = os.MkdirAll(logDir, 0o755)
+	_ = os.MkdirAll(logDir, 0o700)
+	// MkdirAll honours the umask and leaves an old directory untouched.
+	_ = os.Chmod(logDir, 0o700)
 	return &Manager{
 		procs:  map[string]*proc{},
 		keyMu:  map[string]*sync.Mutex{},
@@ -108,8 +110,14 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	}
 
 	logPath := filepath.Join(m.logDir, safeName(s.Key)+".log")
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		m.alloc.Release(s.Key)
+		return Status{}, fmt.Errorf("log %s: %w", logPath, err)
+	}
+	// A log created by an older version is 0644; tighten it on the next Up.
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		m.alloc.Release(s.Key)
 		return Status{}, fmt.Errorf("log %s: %w", logPath, err)
 	}

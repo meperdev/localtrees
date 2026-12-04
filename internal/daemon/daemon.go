@@ -121,7 +121,7 @@ func (d *Daemon) Handler() http.Handler {
 	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		d.table.Load().Handler().ServeHTTP(w, r)
 	})
-	dash := ui.Handler(d.API())
+	dash := ui.Handler(d.API(), DashboardHost)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if router.NormalizeHost(r.Host) == DashboardHost {

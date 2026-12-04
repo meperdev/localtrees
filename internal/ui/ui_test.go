@@ -13,7 +13,7 @@ func TestDashboardServesEmbeddedHTML(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
-	srv := httptest.NewServer(Handler(api))
+	srv := httptest.NewServer(Handler(api, "127.0.0.1"))
 	defer srv.Close()
 
 	res, err := srv.Client().Get(srv.URL + "/")
@@ -51,7 +51,7 @@ func TestDashboardCSPAllowsDataFavicon(t *testing.T) {
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	srv := httptest.NewServer(Handler(api))
+	srv := httptest.NewServer(Handler(api, "127.0.0.1"))
 	defer srv.Close()
 
 	res, err := srv.Client().Get(srv.URL + "/")
@@ -70,7 +70,7 @@ func TestDashboardCSPAllowsDataFavicon(t *testing.T) {
 }
 
 func TestUnknownPathIs404(t *testing.T) {
-	srv := httptest.NewServer(Handler(http.NotFoundHandler()))
+	srv := httptest.NewServer(Handler(http.NotFoundHandler(), "127.0.0.1"))
 	defer srv.Close()
 
 	res, err := srv.Client().Get(srv.URL + "/nope")
@@ -87,7 +87,7 @@ func TestAPIIsMounted(t *testing.T) {
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("api:" + r.URL.Path))
 	})
-	srv := httptest.NewServer(Handler(api))
+	srv := httptest.NewServer(Handler(api, "127.0.0.1"))
 	defer srv.Close()
 
 	res, err := srv.Client().Get(srv.URL + "/api/instances")
@@ -99,5 +99,129 @@ func TestAPIIsMounted(t *testing.T) {
 	n, _ := res.Body.Read(body)
 	if got := string(body[:n]); got != "api:/api/instances" {
 		t.Fatalf("api response = %q", got)
+	}
+}
+
+// testDashboardHost mirrors the daemon hostname; ui cannot import daemon.
+const testDashboardHost = "localtrees.localhost"
+
+// recordingAPI counts forwarded requests so the guard tests can prove that a
+// refused request never reaches the daemon API.
+type recordingAPI struct {
+	calls int
+}
+
+func (a *recordingAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	a.calls++
+	w.WriteHeader(http.StatusOK)
+}
+
+func TestMutationWithoutOriginIsRefused(t *testing.T) {
+	api := &recordingAPI{}
+	h := Handler(api, testDashboardHost)
+
+	req := httptest.NewRequest(http.MethodPost, "http://"+testDashboardHost+"/api/up", strings.NewReader("{}"))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != "cross-origin request refused" {
+		t.Errorf("body = %q, want %q", got, "cross-origin request refused")
+	}
+	if api.calls != 0 {
+		t.Fatalf("stub API reached %d times, want 0", api.calls)
+	}
+}
+
+func TestMutationFromForeignOriginIsRefused(t *testing.T) {
+	api := &recordingAPI{}
+	h := Handler(api, testDashboardHost)
+
+	req := httptest.NewRequest(http.MethodPost, "http://"+testDashboardHost+"/api/up", strings.NewReader("{}"))
+	req.Header.Set("Origin", "http://evil.example")
+	req.Header.Set("X-LocalTrees-CSRF", "1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if api.calls != 0 {
+		t.Fatalf("stub API reached %d times, want 0", api.calls)
+	}
+}
+
+func TestMutationWithoutCSRFHeaderIsRefused(t *testing.T) {
+	api := &recordingAPI{}
+	h := Handler(api, testDashboardHost)
+
+	req := httptest.NewRequest(http.MethodPost, "http://"+testDashboardHost+"/api/up", strings.NewReader("{}"))
+	req.Header.Set("Origin", "http://"+testDashboardHost)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if api.calls != 0 {
+		t.Fatalf("stub API reached %d times, want 0", api.calls)
+	}
+}
+
+func TestSameOriginMutationPasses(t *testing.T) {
+	api := &recordingAPI{}
+	h := Handler(api, testDashboardHost)
+
+	req := httptest.NewRequest(http.MethodPost, "http://"+testDashboardHost+":7080/api/up", strings.NewReader("{}"))
+	req.Header.Set("Origin", "http://"+testDashboardHost+":7080")
+	req.Header.Set("X-LocalTrees-CSRF", "1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if api.calls != 1 {
+		t.Fatalf("stub API reached %d times, want 1", api.calls)
+	}
+}
+
+func TestForeignHostIsRefused(t *testing.T) {
+	api := &recordingAPI{}
+	h := Handler(api, testDashboardHost)
+
+	req := httptest.NewRequest(http.MethodGet, "http://evil.example/api/instances", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if api.calls != 0 {
+		t.Fatalf("stub API reached %d times, want 0", api.calls)
+	}
+}
+
+func TestReadOnlyRequestPasses(t *testing.T) {
+	api := &recordingAPI{}
+	h := Handler(api, testDashboardHost)
+
+	req := httptest.NewRequest(http.MethodGet, "http://"+testDashboardHost+"/api/instances", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if api.calls != 1 {
+		t.Fatalf("stub API reached %d times, want 1", api.calls)
+	}
+}
+
+func TestDashboardSendsCSRFHeader(t *testing.T) {
+	if !strings.Contains(string(index), "X-LocalTrees-CSRF") {
+		t.Fatal("index.html does not send the X-LocalTrees-CSRF header on mutations")
 	}
 }
