@@ -1,18 +1,14 @@
 package daemon
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"time"
 
 	"localtrees/internal/config"
 	"localtrees/internal/docker"
-	"localtrees/internal/worktree"
 )
 
 // TaskView is one declared task as a client sees it.
@@ -130,85 +126,42 @@ func (d *Daemon) composeRunning(p config.Project, s config.Service) bool {
 	return up
 }
 
-// TaskResult is the outcome of a declared task.
+// TaskResult is the outcome of a declared task. State is "running" while the
+// job is still going and "done", "timeout" or "canceled" once it finishes.
+// Non-zero exits are not errors: Exit keeps the command's code.
 type TaskResult struct {
-	Exit   int    `json:"exit"`
-	Output string `json:"output"`
+	Exit      int    `json:"exit"`
+	Output    string `json:"output"`
+	State     string `json:"state"`
+	Job       string `json:"job,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
-// RunTask brings the task's dependencies up and runs it in the worktree, with
-// bash -lc so the command keeps the semantics the bash CLI gave it.
+// RunTask brings the task's dependencies up and blocks until it finishes. It
+// keeps the previous behaviour for existing callers: a task that hits its
+// limit returns the result plus the Spanish timeout error.
 func (d *Daemon) RunTask(path, id string, timeout time.Duration) (TaskResult, error) {
-	inst, err := d.Resolve(path)
+	limit := timeout
+	if limit <= 0 {
+		limit = 10 * time.Minute
+	}
+	job, err := d.StartTask(path, id, limit)
 	if err != nil {
 		return TaskResult{}, err
 	}
-	store, _, err := config.LoadDir(d.cfgDir)
-	if err != nil {
-		return TaskResult{}, err
-	}
-	p, ok := store.Projects[inst.Project]
-	if !ok {
-		return TaskResult{}, fmt.Errorf("proyecto %q desapareció de la config", inst.Project)
-	}
-
-	tasks, err := p.TaskList()
-	if err != nil {
-		return TaskResult{}, err
-	}
-	var task *config.Task
-	for i := range tasks {
-		if tasks[i].ID == id {
-			task = &tasks[i]
-			break
+	for {
+		res, err := d.WaitTask(job, time.Minute)
+		if err != nil {
+			return TaskResult{}, err
 		}
-	}
-	if task == nil {
-		return TaskResult{}, fmt.Errorf("no existe la tarea %q en %s", id, inst.Project)
-	}
-
-	if len(task.Needs) > 0 {
-		if _, err := d.Up(inst.Dir, task.Needs); err != nil {
-			return TaskResult{}, fmt.Errorf("levantando dependencias de %q: %w", id, err)
+		if res.State == "running" {
+			continue
 		}
-	}
-
-	dir := inst.Dir
-	if task.Dir != "" {
-		dir = filepath.Join(inst.Dir, task.Dir)
-	}
-	if !worktree.DirExists(dir) {
-		return TaskResult{}, fmt.Errorf("tarea %q: no existe el directorio %s", id, dir)
-	}
-
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	shell, args := "bash", []string{"-lc", task.Cmd}
-	if _, err := exec.LookPath("bash"); err != nil {
-		shell, args = "sh", []string{"-c", task.Cmd}
-	}
-
-	cmd := exec.CommandContext(ctx, shell, args...)
-	cmd.Dir = dir
-	out, runErr := cmd.CombinedOutput()
-
-	res := TaskResult{Output: string(out)}
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			res.Exit = exitErr.ExitCode()
-		} else {
-			return res, runErr
+		if res.State == "timeout" {
+			return res, fmt.Errorf("la tarea %q superó el tiempo límite de %s", id, limit)
 		}
+		return res, nil
 	}
-	if ctx.Err() == context.DeadlineExceeded {
-		return res, fmt.Errorf("la tarea %q superó el tiempo límite de %s", id, timeout)
-	}
-	return res, nil
 }
 
 // dockerReady is the user-facing reason docker services cannot start.

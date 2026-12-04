@@ -94,8 +94,10 @@ func (a *Allocator) save() {
 	if err != nil {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(a.path), 0o755)
-	_ = os.WriteFile(a.path, raw, 0o644)
+	_ = os.MkdirAll(filepath.Dir(a.path), 0o700)
+	_ = os.Chmod(filepath.Dir(a.path), 0o700)
+	_ = os.WriteFile(a.path, raw, 0o600)
+	_ = os.Chmod(a.path, 0o600)
 }
 
 func portFree(p int) bool {

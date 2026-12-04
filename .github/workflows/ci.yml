@@ -1,0 +1,46 @@
+# CI runs exactly `make check` (gofmt, vet, race tests) so local and CI match.
+# The darwin job only type-checks for macOS and never blocks (continue-on-error).
+# Windows native is out of scope; WSL2 is the supported path.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: make check (linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: make check
+        run: make check
+
+  darwin:
+    name: darwin compile (tracking, non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: go vet for darwin
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: go vet ./...

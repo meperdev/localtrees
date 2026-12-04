@@ -9,9 +9,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
+
+// idPattern is the DNS-safe id a project, service or task may use. Anything
+// else is a config problem, never a silent skip: an id ends up in a hostname
+// and a docker compose project name.
+var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
 
 // Service is one process or docker service declared for a project.
 type Service struct {
@@ -99,8 +105,29 @@ func LoadDir(dir string) (*Store, []error, error) {
 			continue
 		}
 		p.ID = id
+		if !idPattern.MatchString(id) {
+			problems = append(problems, fmt.Errorf("%s: project id %q must match %s", path, id, idPattern))
+			continue
+		}
 		if p.Dir == "" {
 			problems = append(problems, fmt.Errorf("%s: no \"dir\"", path))
+			continue
+		}
+		if !filepath.IsAbs(p.Dir) {
+			problems = append(problems, fmt.Errorf("%s: dir %q must be absolute", path, p.Dir))
+			continue
+		}
+		if reason := validateServices(p.Services); reason != "" {
+			problems = append(problems, fmt.Errorf("%s: %s", path, reason))
+			continue
+		}
+		tasks, err := p.TaskList()
+		if err != nil {
+			problems = append(problems, fmt.Errorf("%s: %v", path, err))
+			continue
+		}
+		if reason := validateTasks(tasks); reason != "" {
+			problems = append(problems, fmt.Errorf("%s: %s", path, reason))
 			continue
 		}
 		store.Projects[id] = p
@@ -114,6 +141,36 @@ func LoadDir(dir string) (*Store, []error, error) {
 	}
 
 	return store, problems, nil
+}
+
+// validateServices reports the first invalid or duplicated service id, or "".
+func validateServices(services []Service) string {
+	seen := make(map[string]bool, len(services))
+	for _, s := range services {
+		if !idPattern.MatchString(s.ID) {
+			return fmt.Sprintf("service id %q must match %s", s.ID, idPattern)
+		}
+		if seen[s.ID] {
+			return fmt.Sprintf("duplicate service id %q", s.ID)
+		}
+		seen[s.ID] = true
+	}
+	return ""
+}
+
+// validateTasks reports the first invalid or duplicated task id, or "".
+func validateTasks(tasks []Task) string {
+	seen := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		if !idPattern.MatchString(t.ID) {
+			return fmt.Sprintf("task id %q must match %s", t.ID, idPattern)
+		}
+		if seen[t.ID] {
+			return fmt.Sprintf("duplicate task id %q", t.ID)
+		}
+		seen[t.ID] = true
+	}
+	return ""
 }
 
 // IDs returns the project ids in stable order.

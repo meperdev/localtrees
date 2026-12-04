@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,24 +57,50 @@ type proc struct {
 type Manager struct {
 	mu     sync.Mutex
 	procs  map[string]*proc
+	keyMu  map[string]*sync.Mutex // one mutex per key, guarded by mu
 	alloc  *ports.Allocator
 	logDir string
 }
 
 // New builds a manager. logDir is where per-service logs are appended.
 func New(alloc *ports.Allocator, logDir string) *Manager {
-	_ = os.MkdirAll(logDir, 0o755)
-	return &Manager{procs: map[string]*proc{}, alloc: alloc, logDir: logDir}
+	_ = os.MkdirAll(logDir, 0o700)
+	// MkdirAll honours the umask and leaves an old directory untouched.
+	_ = os.Chmod(logDir, 0o700)
+	return &Manager{
+		procs:  map[string]*proc{},
+		keyMu:  map[string]*sync.Mutex{},
+		alloc:  alloc,
+		logDir: logDir,
+	}
+}
+
+// lockKey serializes Up and Down for one key and returns the unlock func. The
+// key mutex is created under mu and held for the whole operation, so two
+// concurrent Up calls cannot both pass the "already running?" check.
+func (m *Manager) lockKey(key string) func() {
+	m.mu.Lock()
+	mu, ok := m.keyMu[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.keyMu[key] = mu
+	}
+	m.mu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 // Up starts a service unless the same key is already running. It is
 // idempotent: calling it twice returns the live status, not a second process.
 func (m *Manager) Up(s Spec) (Status, error) {
+	unlock := m.lockKey(s.Key)
+	defer unlock()
+
 	m.mu.Lock()
 	if p, ok := m.procs[s.Key]; ok && !p.exited {
-		st := p.status(m)
+		sn := p.snap()
 		m.mu.Unlock()
-		return st, nil
+		return sn.status(), nil
 	}
 	m.mu.Unlock()
 
@@ -83,8 +110,14 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	}
 
 	logPath := filepath.Join(m.logDir, safeName(s.Key)+".log")
-	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		m.alloc.Release(s.Key)
+		return Status{}, fmt.Errorf("log %s: %w", logPath, err)
+	}
+	// A log created by an older version is 0644; tighten it on the next Up.
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		m.alloc.Release(s.Key)
 		return Status{}, fmt.Errorf("log %s: %w", logPath, err)
 	}
@@ -111,69 +144,137 @@ func (m *Manager) Up(s Spec) (Status, error) {
 
 	m.mu.Lock()
 	m.procs[s.Key] = p
+	sn := p.snap()
 	m.mu.Unlock()
 
 	go func() {
 		_ = c.Wait()
 		m.mu.Lock()
 		p.exited = true
+		current := m.procs[s.Key] == p
 		m.mu.Unlock()
-		m.alloc.Release(s.Key)
+		// Free the live lease only if this proc is still the registered one. A
+		// Down then Up can install a newer proc for the same key whose lease
+		// must stay taken; releasing by key alone would free the new lease.
+		if current {
+			m.alloc.Release(s.Key)
+		}
 	}()
 
-	return p.status(m), nil
+	return sn.status(), nil
 }
 
 // Down stops the process group of key. It never signals a process it did not
-// start: the group was created by this daemon.
+// start: the group was created by this daemon. It waits for the whole group,
+// not just the leader, so grandchildren that outlive the shell leader die too.
 func (m *Manager) Down(key string) error {
+	unlock := m.lockKey(key)
+	defer unlock()
+
 	m.mu.Lock()
 	p, ok := m.procs[key]
+	pid := 0
+	if ok && p.cmd.Process != nil {
+		pid = p.cmd.Process.Pid
+	}
 	m.mu.Unlock()
-	if !ok || p.cmd.Process == nil {
+	if !ok || pid == 0 {
 		return nil
 	}
 
-	pid := p.cmd.Process.Pid
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	pgid := pid // Setpgid makes the leader the group leader: pid == pgid.
+	if !groupAlive(pgid) {
+		// Nothing to signal. This also covers an already-exited process
+		// whose pid may have been recycled into an unrelated group.
+		m.markExited(p, key)
+		return nil
+	}
 
-	deadline := time.Now().Add(5 * time.Second)
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	waitGroupDead(pgid, 5*time.Second)
+	if groupAlive(pgid) {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		waitGroupDead(pgid, time.Second)
+	}
+	m.markExited(p, key)
+	return nil
+}
+
+// markExited records the dead state and frees the live lease. The Wait
+// goroutine does the same; both are idempotent.
+func (m *Manager) markExited(p *proc, key string) {
+	m.mu.Lock()
+	p.exited = true
+	current := m.procs[key] == p
+	m.mu.Unlock()
+	// Only free the lease if this proc is still current for the key: a Down
+	// followed by an Up can install a newer proc whose lease must stay taken.
+	if current {
+		m.alloc.Release(key)
+	}
+}
+
+func waitGroupDead(pgid int, d time.Duration) {
+	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
-		m.mu.Lock()
-		done := p.exited
-		m.mu.Unlock()
-		if done {
-			return nil
+		if !groupAlive(pgid) {
+			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
 
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	m.alloc.Release(key)
-	return nil
+// groupAlive reports whether any process in the group still exists. EPERM
+// means the group exists but belongs to another user, which still counts as
+// alive: we must not assume it is gone.
+func groupAlive(pgid int) bool {
+	err := syscall.Kill(-pgid, 0)
+	return err == nil || err == syscall.EPERM
 }
 
 // DownAll stops every process of a project/worktree pair.
 func (m *Manager) DownAll(prefix string) error {
-	for _, st := range m.List() {
-		if strings.HasPrefix(st.Key, prefix) {
-			if err := m.Down(st.Key); err != nil {
-				return err
-			}
+	m.mu.Lock()
+	keys := make([]string, 0, len(m.procs))
+	for k := range m.procs {
+		if strings.HasPrefix(k, prefix) {
+			keys = append(keys, k)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, k := range keys {
+		if err := m.Down(k); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// List returns every process this daemon knows about, in stable order.
+// List returns every process this daemon knows about, in stable order. The
+// health probes run outside the lock and in parallel: with N hanging services
+// this is one timeout, not N, and Up/Down are never blocked by a probe.
 func (m *Manager) List() []Status {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	out := make([]Status, 0, len(m.procs))
+	snaps := make([]snap, 0, len(m.procs))
 	for _, p := range m.procs {
-		out = append(out, p.status(m))
+		snaps = append(snaps, p.snap())
 	}
+	m.mu.Unlock()
+
+	out := make([]Status, len(snaps))
+	var wg sync.WaitGroup
+	wg.Add(len(snaps))
+	for i := range snaps {
+		i := i
+		go func() {
+			defer wg.Done()
+			out[i] = snaps[i].status()
+		}()
+	}
+	wg.Wait()
+
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
 	return out
 }
 
@@ -188,23 +289,40 @@ func (m *Manager) LogPath(key string) (string, bool) {
 	return p.log, true
 }
 
-func (p *proc) status(m *Manager) Status {
-	st := Status{
-		Key:      p.spec.Key,
-		Project:  p.spec.Project,
-		Worktree: p.spec.Worktree,
-		Service:  p.spec.Service,
-		Port:     p.port,
-		LogPath:  p.log,
-		Started:  p.start.Format(time.RFC3339),
-	}
+// snap is an immutable copy of a proc taken under the manager lock. Health is
+// probed from the snapshot after the lock is released, never while holding it.
+type snap struct {
+	spec   Spec
+	port   int
+	pid    int
+	log    string
+	start  time.Time
+	exited bool
+}
+
+func (p *proc) snap() snap {
+	s := snap{spec: p.spec, port: p.port, log: p.log, start: p.start, exited: p.exited}
 	if p.cmd.Process != nil {
-		st.PID = p.cmd.Process.Pid
+		s.pid = p.cmd.Process.Pid
+	}
+	return s
+}
+
+func (s snap) status() Status {
+	st := Status{
+		Key:      s.spec.Key,
+		Project:  s.spec.Project,
+		Worktree: s.spec.Worktree,
+		Service:  s.spec.Service,
+		Port:     s.port,
+		PID:      s.pid,
+		LogPath:  s.log,
+		Started:  s.start.Format(time.RFC3339),
 	}
 	switch {
-	case p.exited:
+	case s.exited:
 		st.State = "exited"
-	case healthy(p.spec.HealthURL, p.port):
+	case healthy(s.spec.HealthURL, s.port):
 		st.State = "up"
 	default:
 		st.State = "starting"

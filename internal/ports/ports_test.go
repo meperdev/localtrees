@@ -2,6 +2,8 @@ package ports
 
 import (
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -88,5 +90,21 @@ func TestAcquireHonoursPreferredPort(t *testing.T) {
 	}
 	if other == pref {
 		t.Fatalf("port %d handed to two worktrees", pref)
+	}
+}
+
+func TestLeasesFileIsPrivate(t *testing.T) {
+	dir := t.TempDir()
+	a := New(dir)
+	if _, err := a.Acquire("meperpos//web", 0); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+
+	fi, err := os.Stat(filepath.Join(dir, "leases.json"))
+	if err != nil {
+		t.Fatalf("stat leases.json: %v", err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Fatalf("leases.json mode = %04o, want 0600", got)
 	}
 }

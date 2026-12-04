@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -102,5 +103,91 @@ func TestRunTaskReturnsOutputAndExitCode(t *testing.T) {
 
 	if _, err := d.RunTask(proj, "nope", time.Second); err == nil {
 		t.Fatal("expected an error for an unknown task")
+	}
+}
+
+// newServiceDaemon writes one project with a single long-running command and
+// returns a daemon whose runtime dir is disposable. The project dir is not a
+// git repo on purpose: Resolve must match it as a plain declared directory.
+func newServiceDaemon(t *testing.T) (*Daemon, string, string) {
+	t.Helper()
+	proj := t.TempDir()
+	cfg := t.TempDir()
+	runtime := t.TempDir()
+	body := `{"name":"P","dir":"` + proj + `","services":[{"id":"web","cmd":"sleep 30"}]}`
+	if err := os.WriteFile(filepath.Join(cfg, "p.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := New(cfg, 80, runtime) // 80 is just a value; nothing binds it here
+	return d, proj, runtime
+}
+
+// Concurrent Up calls for the same instance must start one process: the
+// per-instance lock serializes them and the supervisor key lock sees the first.
+func TestUpConcurrentSameInstanceStartsOneProcess(t *testing.T) {
+	d, proj, runtime := newServiceDaemon(t)
+	t.Cleanup(func() { _, _ = d.Down(proj) })
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = d.Up(proj, nil)
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("Up %d: %v", i, err)
+		}
+	}
+
+	raw, err := os.ReadFile(filepath.Join(runtime, "logs", "p__web.log"))
+	if err != nil {
+		t.Fatalf("read web log: %v", err)
+	}
+	if got := strings.Count(string(raw), "=== localtrees"); got != 1 {
+		t.Fatalf("web log banner count = %d, want exactly 1", got)
+	}
+}
+
+// Up, Down and Rebuild for one instance must be free of data races and must
+// never return an error under -race.
+func TestConcurrentRebuildAndUpDownIsRaceFree(t *testing.T) {
+	d, proj, _ := newServiceDaemon(t)
+	t.Cleanup(func() { _, _ = d.Down(proj) })
+
+	const rounds = 5
+	var wg sync.WaitGroup
+	errCh := make(chan error, rounds*3)
+	for i := 0; i < rounds; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			if _, err := d.Up(proj, nil); err != nil {
+				errCh <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, err := d.Down(proj); err != nil {
+				errCh <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := d.Rebuild(); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent operation failed: %v", err)
 	}
 }
