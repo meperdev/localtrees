@@ -47,6 +47,28 @@ func TestDashboardServesEmbeddedHTML(t *testing.T) {
 	}
 }
 
+func TestDashboardCSPAllowsDataFavicon(t *testing.T) {
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(Handler(api))
+	defer srv.Close()
+
+	res, err := srv.Client().Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	defer res.Body.Close()
+
+	if csp := res.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "img-src data:") {
+		t.Errorf("CSP must allow data: images for the favicon, got: %q", csp)
+	}
+	body, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(body), `rel="icon" href="data:image/svg+xml`) {
+		t.Errorf("dashboard favicon missing or not a data: URI")
+	}
+}
+
 func TestUnknownPathIs404(t *testing.T) {
 	srv := httptest.NewServer(Handler(http.NotFoundHandler()))
 	defer srv.Close()
