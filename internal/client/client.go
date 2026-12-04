@@ -178,6 +178,12 @@ func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
 			return res, err
 		}
 	}
+	switch res.State {
+	case "timeout":
+		return res, fmt.Errorf("la tarea %q superó el tiempo límite", id)
+	case "canceled":
+		return res, fmt.Errorf("la tarea %q fue cancelada", id)
+	}
 	return res, nil
 }
 
