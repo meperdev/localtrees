@@ -6,6 +6,8 @@
 package worktree
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -59,7 +61,33 @@ func List(root string) ([]Info, error) {
 		}
 		infos = append(infos, info)
 	}
+	disambiguateTags(infos)
 	return infos, nil
+}
+
+// disambiguateTags appends a short hash of the worktree path to every tag used
+// by more than one non-base worktree. Colliding slugs (fix/login vs fix-login,
+// two detached worktrees, or a 40-char cut) would otherwise claim the same
+// host. Non-colliding tags keep their stable URL.
+func disambiguateTags(infos []Info) {
+	counts := make(map[string]int, len(infos))
+	for _, info := range infos {
+		if !info.Base && info.Tag != "" {
+			counts[info.Tag]++
+		}
+	}
+	for i := range infos {
+		info := &infos[i]
+		if info.Base || info.Tag == "" || counts[info.Tag] < 2 {
+			continue
+		}
+		h := sha256.Sum256([]byte(info.Path))
+		tag := info.Tag + "-" + hex.EncodeToString(h[:])[:6]
+		if len(tag) > 47 {
+			tag = tag[:47]
+		}
+		info.Tag = tag
+	}
 }
 
 // Resolve finds the worktree containing path.

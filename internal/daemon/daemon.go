@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +63,7 @@ type Daemon struct {
 	mu          sync.Mutex
 	dockerCache map[string]dockerProbe
 	table       atomic.Pointer[router.Table]
+	problems    atomic.Pointer[[]string]
 
 	// instMuMu guards instMu. Use a separate mutex: d.mu guards dockerCache
 	// and must not couple docker probes to Up/Down serialization.
@@ -87,6 +90,7 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 		jobs:        map[string]*job{},
 	}
 	d.table.Store(emptyTable())
+	d.problems.Store(&[]string{})
 	return d
 }
 
@@ -140,11 +144,26 @@ func (d *Daemon) Handler() http.Handler {
 // Routes returns the live table.
 func (d *Daemon) Routes() []router.Route { return d.table.Load().Routes() }
 
+// Problems returns the config and rebuild problems of the last rebuild. The
+// slice is always non-nil so the API can serve an empty JSON array.
+func (d *Daemon) Problems() []string {
+	p := d.problems.Load()
+	if p == nil {
+		return []string{}
+	}
+	return append([]string{}, (*p)...)
+}
+
 // Rebuild recomputes the table from the current config and processes.
 func (d *Daemon) Rebuild() error { return d.rebuild() }
 
 // Resolve maps a filesystem path to the project and worktree it belongs to.
+// It picks the project with the most specific directory: a monorepo subdir
+// beats the whole repo, and a deeper declared dir beats its parent.
 func (d *Daemon) Resolve(path string) (Instance, error) {
+	if !filepath.IsAbs(path) {
+		return Instance{}, fmt.Errorf("path must be absolute: %s", path)
+	}
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
 		return Instance{}, err
@@ -154,24 +173,69 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 	if wtErr != nil && !errors.Is(wtErr, worktree.ErrNotRepo) {
 		return Instance{}, wtErr
 	}
+	inRepo := wtErr == nil && wt.Root != "" && wt.Path != ""
 
+	type match struct {
+		project config.Project
+		wt      worktree.Info
+		score   int
+	}
+	var matches []match
 	for _, id := range store.IDs() {
 		p := store.Projects[id]
-		if wtErr == nil {
+		if inRepo {
 			if sameDir(p.Dir, wt.Root) {
-				return d.instance(p, wt, states(d.mgr.List())), nil
+				matches = append(matches, match{p, wt, 0})
+				continue
+			}
+			if !isUnder(p.Dir, wt.Root) {
+				continue
+			}
+			rel, err := filepath.Rel(cleanReal(wt.Root), cleanReal(p.Dir))
+			if err != nil || rel == "." {
+				continue
+			}
+			target := filepath.Join(wt.Path, rel)
+			if sameDir(path, target) || isUnder(path, target) {
+				matches = append(matches, match{p, wt, len(rel)})
 			}
 			continue
 		}
 		if sameDir(p.Dir, path) || isUnder(path, p.Dir) {
-			return d.instance(p, worktree.Info{Path: p.Dir, Base: true}, states(d.mgr.List())), nil
+			// A synthetic base worktree rooted and pathed at the project.
+			synthetic := worktree.Info{Path: p.Dir, Root: p.Dir, Base: true}
+			matches = append(matches, match{p, synthetic, len(cleanReal(p.Dir))})
 		}
 	}
 
 	if len(store.Projects) == 0 {
 		return Instance{}, fmt.Errorf("no hay proyectos declarados en %s", d.cfgDir)
 	}
-	return Instance{}, fmt.Errorf("ningún proyecto declarado contiene %s", path)
+	if len(matches) == 0 {
+		return Instance{}, fmt.Errorf("ningún proyecto declarado contiene %s", path)
+	}
+
+	best := matches[0].score
+	for _, m := range matches[1:] {
+		if m.score > best {
+			best = m.score
+		}
+	}
+	var chosen []match
+	for _, m := range matches {
+		if m.score == best {
+			chosen = append(chosen, m)
+		}
+	}
+	if len(chosen) > 1 {
+		ids := make([]string, 0, len(chosen))
+		for _, m := range chosen {
+			ids = append(ids, m.project.ID)
+		}
+		sort.Strings(ids)
+		return Instance{}, fmt.Errorf("ambiguous project for %s: %s", path, strings.Join(ids, ", "))
+	}
+	return d.instance(chosen[0].project, chosen[0].wt, states(d.mgr.List())), nil
 }
 
 // Up starts the requested services (all managed ones by default) and rebuilds
@@ -192,6 +256,10 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 	p, ok := store.Projects[inst.Project]
 	if !ok {
 		return Instance{}, fmt.Errorf("proyecto %q desapareció de la config", inst.Project)
+	}
+
+	if bad := unknownService(p, only); bad != "" {
+		return Instance{}, fmt.Errorf("unknown service %q in %s", bad, p.ID)
 	}
 
 	for _, s := range p.Services {
@@ -296,13 +364,33 @@ func (d *Daemon) rebuild() error {
 	d.rebuildMu.Lock()
 	defer d.rebuildMu.Unlock()
 
-	store, _, err := config.LoadDir(d.cfgDir)
+	store, problems, err := config.LoadDir(d.cfgDir)
 	if err != nil {
 		return err
 	}
 
 	live := states(d.mgr.List())
 	byHost := map[string]router.Route{}
+	routes := make([]router.Route, 0)
+
+	// add validates a route before it joins the table. A bad target or a host
+	// already claimed is a problem, not a reason to drop the whole table: the
+	// processes are already running by the time the table is rebuilt.
+	add := func(r router.Route) {
+		host := router.NormalizeHost(r.Host)
+		target, err := url.Parse(strings.TrimSuffix(r.Target, "/"))
+		if err != nil || target.Scheme == "" || target.Host == "" {
+			problems = append(problems, fmt.Errorf("host %s: invalid target %q", r.Host, r.Target))
+			return
+		}
+		if first, taken := byHost[host]; taken {
+			problems = append(problems, fmt.Errorf("host %s is claimed by %s and %s", host, routeOwner(first), routeOwner(r)))
+			return
+		}
+		r.Host = host
+		byHost[host] = r
+		routes = append(routes, r)
+	}
 
 	for _, id := range store.IDs() {
 		p := store.Projects[id]
@@ -314,50 +402,58 @@ func (d *Daemon) rebuild() error {
 				if sv.Target == "" {
 					continue
 				}
-				host := hostFor(sv.ID, wt.Tag, p.ID)
-				byHost[host] = router.Route{
-					Host:     host,
+				add(router.Route{
+					Host:     hostFor(sv.ID, wt.Tag, p.ID),
 					Target:   sv.Target,
 					Project:  p.ID,
 					Service:  sv.ID,
 					Worktree: wt.Tag,
-				}
+				})
 				if sv.Open && root == nil {
 					root = sv
 				}
 			}
 			if root != nil {
-				host := hostFor("", wt.Tag, p.ID)
-				byHost[host] = router.Route{
-					Host:     host,
+				add(router.Route{
+					Host:     hostFor("", wt.Tag, p.ID),
 					Target:   root.Target,
 					Project:  p.ID,
 					Service:  root.ID,
 					Worktree: wt.Tag,
-				}
+				})
 			}
 		}
 	}
 
-	routes := make([]router.Route, 0, len(byHost))
-	for _, r := range byHost {
-		routes = append(routes, r)
-	}
 	table, err := router.NewTable(routes)
 	if err != nil {
 		return err
 	}
 	d.table.Store(table)
+	out := make([]string, 0, len(problems))
+	for _, p := range problems {
+		out = append(out, p.Error())
+	}
+	d.problems.Store(&out)
 	return nil
 }
 
+// routeOwner names a route in a conflict problem.
+func routeOwner(r router.Route) string {
+	return r.Project + "/" + r.Worktree + "/" + r.Service
+}
+
 func (d *Daemon) instance(p config.Project, wt worktree.Info, states map[string]supervisor.Status) Instance {
+	dir := wt.Path
+	if rel := projectRel(p, wt); rel != "" {
+		dir = filepath.Join(wt.Path, rel)
+	}
 	inst := Instance{
 		Project:  p.ID,
 		Name:     p.Name,
 		Worktree: wt.Tag,
 		Branch:   wt.Branch,
-		Dir:      wt.Path,
+		Dir:      dir,
 		Repo:     p.Dir,
 	}
 
@@ -425,6 +521,24 @@ func states(all []supervisor.Status) map[string]supervisor.Status {
 	return out
 }
 
+// unknownService returns the first requested id that the project does not
+// declare, or "". An empty only list asks for every service.
+func unknownService(p config.Project, only []string) string {
+	for _, id := range only {
+		found := false
+		for _, s := range p.Services {
+			if s.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return id
+		}
+	}
+	return ""
+}
+
 func wanted(only []string, id string) bool {
 	if len(only) == 0 {
 		return true
@@ -461,6 +575,19 @@ func publicURL(host string, port int) string {
 		return "http://" + host
 	}
 	return "http://" + host + ":" + strconv.Itoa(port)
+}
+
+// projectRel is the monorepo subdirectory of p inside the worktree root, or ""
+// when p covers the whole repo (or is not a repo at all).
+func projectRel(p config.Project, wt worktree.Info) string {
+	if wt.Root == "" || wt.Path == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(cleanReal(wt.Root), cleanReal(p.Dir))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return rel
 }
 
 func sameDir(a, b string) bool {
@@ -617,6 +744,10 @@ func (d *Daemon) API() http.Handler {
 
 	mux.HandleFunc("GET /api/routes", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, d.Routes())
+	})
+
+	mux.HandleFunc("GET /api/problems", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, d.Problems())
 	})
 
 	mux.HandleFunc("POST /api/task", func(w http.ResponseWriter, r *http.Request) {

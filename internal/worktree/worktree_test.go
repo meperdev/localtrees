@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -98,6 +99,96 @@ func TestResolveNestedDirectory(t *testing.T) {
 	}
 	if !samePath(got.Path, wt) {
 		t.Errorf("Path = %q, want %q", got.Path, wt)
+	}
+}
+
+func TestCollidingTagsAreDisambiguated(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", ".")
+	gitRun(t, repo, "commit", "-qm", "init")
+
+	wtA := filepath.Join(root, "wt-a")
+	wtB := filepath.Join(root, "wt-b")
+	wtC := filepath.Join(root, "wt-c")
+	gitRun(t, repo, "worktree", "add", "-q", "-b", "fix/login", wtA)
+	gitRun(t, repo, "worktree", "add", "-q", "-b", "fix-login", wtB)
+	gitRun(t, repo, "worktree", "add", "-q", "-b", "feat/x", wtC)
+
+	all, err := List(repo)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	info := func(path string) Info {
+		for _, in := range all {
+			if samePath(in.Path, path) {
+				return in
+			}
+		}
+		t.Fatalf("no worktree for %s: %+v", path, all)
+		return Info{}
+	}
+	a, b, c := info(wtA), info(wtB), info(wtC)
+
+	if a.Tag == b.Tag {
+		t.Fatalf("colliding tags were not disambiguated: both %q", a.Tag)
+	}
+	for _, tag := range []string{a.Tag, b.Tag} {
+		if !strings.HasPrefix(tag, "fix-login-") {
+			t.Errorf("tag = %q, want a fix-login- prefix", tag)
+		}
+		if len(tag) > 47 {
+			t.Errorf("tag = %q is longer than 47 chars", tag)
+		}
+	}
+	if c.Tag != "feat-x" {
+		t.Errorf("non-colliding tag = %q, want feat-x", c.Tag)
+	}
+}
+
+func TestTwoDetachedWorktreesGetDistinctTags(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, repo, "add", ".")
+	gitRun(t, repo, "commit", "-qm", "init")
+
+	gitRun(t, repo, "worktree", "add", "-q", "--detach", filepath.Join(root, "det-a"))
+	gitRun(t, repo, "worktree", "add", "-q", "--detach", filepath.Join(root, "det-b"))
+
+	all, err := List(repo)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var tags []string
+	for _, in := range all {
+		if !in.Base {
+			tags = append(tags, in.Tag)
+		}
+	}
+	if len(tags) != 2 {
+		t.Fatalf("got %d worktree tags, want 2: %v", len(tags), tags)
+	}
+	if tags[0] == tags[1] {
+		t.Fatalf("detached tags collide: %q", tags[0])
+	}
+	for _, tag := range tags {
+		if !strings.HasPrefix(tag, "detached-") {
+			t.Errorf("tag = %q, want a detached- prefix", tag)
+		}
 	}
 }
 

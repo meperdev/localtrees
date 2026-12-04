@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -98,6 +99,115 @@ func TestSelectedUnknownProjectIsAnError(t *testing.T) {
 func TestLoadDirMissingDirectoryIsAnError(t *testing.T) {
 	if _, _, err := LoadDir(filepath.Join(t.TempDir(), "does-not-exist")); err == nil {
 		t.Fatal("expected an error for a missing config dir")
+	}
+}
+
+// problemFor returns the single problem mentioning file, or fails.
+func problemFor(t *testing.T, problems []error, file string) {
+	t.Helper()
+	for _, p := range problems {
+		if strings.Contains(p.Error(), file) {
+			return
+		}
+	}
+	t.Fatalf("no problem mentions %q: %v", file, problems)
+}
+
+func TestInvalidProjectIDIsAProblem(t *testing.T) {
+	dir := writeFiles(t, map[string]string{
+		"Bad Project.json": `{"name":"P","dir":"` + t.TempDir() + `"}`,
+	})
+	store, problems, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if len(store.Projects) != 0 {
+		t.Fatalf("invalid project was loaded: %v", store.Projects)
+	}
+	problemFor(t, problems, "Bad Project.json")
+}
+
+func TestRelativeDirIsAProblem(t *testing.T) {
+	dir := writeFiles(t, map[string]string{
+		"p.json": `{"name":"P","dir":"relative/path"}`,
+	})
+	store, problems, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if _, ok := store.Projects["p"]; ok {
+		t.Fatal("project with a relative dir was loaded")
+	}
+	problemFor(t, problems, "p.json")
+}
+
+func TestInvalidOrDuplicateServiceIDIsAProblem(t *testing.T) {
+	cases := map[string]string{
+		"invalid":   `{"name":"P","dir":"` + t.TempDir() + `","services":[{"id":"Web App"}]}`,
+		"duplicate": `{"name":"P","dir":"` + t.TempDir() + `","services":[{"id":"web"},{"id":"web"}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := writeFiles(t, map[string]string{"p.json": body})
+			store, problems, err := LoadDir(dir)
+			if err != nil {
+				t.Fatalf("LoadDir: %v", err)
+			}
+			if _, ok := store.Projects["p"]; ok {
+				t.Fatal("project with a bad service id was loaded")
+			}
+			problemFor(t, problems, "p.json")
+		})
+	}
+}
+
+func TestInvalidOrDuplicateTaskIDIsAProblem(t *testing.T) {
+	cases := map[string]string{
+		"invalid":   `{"name":"P","dir":"` + t.TempDir() + `","tasks":[{"id":"Seed Task"}]}`,
+		"duplicate": `{"name":"P","dir":"` + t.TempDir() + `","tasks":[{"id":"seed"},{"id":"seed"}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := writeFiles(t, map[string]string{"p.json": body})
+			store, problems, err := LoadDir(dir)
+			if err != nil {
+				t.Fatalf("LoadDir: %v", err)
+			}
+			if _, ok := store.Projects["p"]; ok {
+				t.Fatal("project with a bad task id was loaded")
+			}
+			problemFor(t, problems, "p.json")
+		})
+	}
+}
+
+func TestMalformedTasksIsAProblem(t *testing.T) {
+	dir := writeFiles(t, map[string]string{
+		"p.json": `{"name":"P","dir":"` + t.TempDir() + `","tasks":{"not":"a list"}}`,
+	})
+	store, problems, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if _, ok := store.Projects["p"]; ok {
+		t.Fatal("project with malformed tasks was loaded")
+	}
+	problemFor(t, problems, "p.json")
+}
+
+func TestValidConfigStillLoads(t *testing.T) {
+	dir := writeFiles(t, map[string]string{
+		"p.json": `{"name":"P","dir":"` + t.TempDir() + `","services":[{"id":"web-1"},{"id":"api_2"}],"tasks":[{"id":"seed"},{"id":"migrate-2"}]}`,
+	})
+	store, problems, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if len(problems) != 0 {
+		t.Fatalf("unexpected problems: %v", problems)
+	}
+	if _, ok := store.Projects["p"]; !ok {
+		t.Fatal("valid project was not loaded")
 	}
 }
 

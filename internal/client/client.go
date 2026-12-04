@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -42,10 +43,15 @@ func (c *Client) Health() error {
 	return err
 }
 
-// Resolve returns the instance for a path.
+// Resolve returns the instance for a path. A relative path is resolved against
+// the caller's cwd, never the daemon's.
 func (c *Client) Resolve(path string) (daemon.Instance, error) {
 	var out daemon.Instance
-	err := c.get(context.Background(), "/api/resolve", url.Values{"path": {path}}, &out)
+	abs, err := absPath(path)
+	if err != nil {
+		return out, err
+	}
+	err = c.get(context.Background(), "/api/resolve", url.Values{"path": {abs}}, &out)
 	return out, err
 }
 
@@ -59,7 +65,11 @@ func (c *Client) Instances() ([]daemon.Instance, error) {
 // Up starts services for the instance at path.
 func (c *Client) Up(path string, services []string) (daemon.Instance, error) {
 	var out daemon.Instance
-	err := c.post(context.Background(), "/api/up", map[string]any{"path": path, "services": services}, &out)
+	abs, err := absPath(path)
+	if err != nil {
+		return out, err
+	}
+	err = c.post(context.Background(), "/api/up", map[string]any{"path": abs, "services": services}, &out)
 	return out, err
 }
 
@@ -69,7 +79,11 @@ func (c *Client) Down(path string) (string, error) {
 	var out struct {
 		Notice string `json:"notice"`
 	}
-	err := c.post(context.Background(), "/api/down", map[string]any{"path": path}, &out)
+	abs, err := absPath(path)
+	if err != nil {
+		return "", err
+	}
+	err = c.post(context.Background(), "/api/down", map[string]any{"path": abs}, &out)
 	return out.Notice, err
 }
 
@@ -85,8 +99,12 @@ func (c *Client) Logs(path, service string, lines int) (string, error) {
 	var out struct {
 		Log string `json:"log"`
 	}
-	q := url.Values{"path": {path}, "service": {service}, "lines": {strconv.Itoa(lines)}}
-	err := c.get(context.Background(), "/api/logs", q, &out)
+	abs, err := absPath(path)
+	if err != nil {
+		return "", err
+	}
+	q := url.Values{"path": {abs}, "service": {service}, "lines": {strconv.Itoa(lines)}}
+	err = c.get(context.Background(), "/api/logs", q, &out)
 	return out.Log, err
 }
 
@@ -144,9 +162,22 @@ func decode(res *http.Response, out any) error {
 // returned result is either final or State "running" with a Job id.
 func (c *Client) TaskStart(ctx context.Context, path, id string, wait time.Duration) (daemon.TaskResult, error) {
 	var out daemon.TaskResult
-	body := map[string]any{"path": path, "id": id, "wait_ms": wait.Milliseconds()}
-	err := c.post(ctx, "/api/task", body, &out)
+	abs, err := absPath(path)
+	if err != nil {
+		return out, err
+	}
+	body := map[string]any{"path": abs, "id": id, "wait_ms": wait.Milliseconds()}
+	err = c.post(ctx, "/api/task", body, &out)
 	return out, err
+}
+
+// absPath resolves a caller path against its own working directory. The daemon
+// may run from another cwd, so it must never do the conversion.
+func absPath(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	return filepath.Abs(path)
 }
 
 // TaskWait waits up to wait for a task job to finish or advance.
