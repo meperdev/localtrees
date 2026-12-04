@@ -67,6 +67,10 @@ type Daemon struct {
 	instMuMu  sync.Mutex
 	instMu    map[string]*sync.Mutex // one mutex per project+worktree
 	rebuildMu sync.Mutex             // serializes rebuild; no generation counter
+
+	// jobsMu guards jobs, the registry of running and recently finished tasks.
+	jobsMu sync.Mutex
+	jobs   map[string]*job
 }
 
 // New builds a daemon. runtimeDir holds logs, port leases and generated
@@ -80,6 +84,7 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 		docker:      docker.Detect(),
 		dockerCache: map[string]dockerProbe{},
 		instMu:      map[string]*sync.Mutex{},
+		jobs:        map[string]*job{},
 	}
 	d.table.Store(emptyTable())
 	return d
@@ -616,8 +621,9 @@ func (d *Daemon) API() http.Handler {
 
 	mux.HandleFunc("POST /api/task", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Path string `json:"path"`
-			ID   string `json:"id"`
+			Path   string `json:"path"`
+			ID     string `json:"id"`
+			WaitMS *int   `json:"wait_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, err)
@@ -627,7 +633,55 @@ func (d *Daemon) API() http.Handler {
 			writeErr(w, errors.New("faltan path e id"))
 			return
 		}
-		res, err := d.RunTask(body.Path, body.ID, 10*time.Minute)
+		wait := 30 * time.Second
+		if body.WaitMS != nil {
+			wait = taskWait(*body.WaitMS)
+		}
+		job, err := d.StartTask(body.Path, body.ID, 10*time.Minute)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		res, err := d.WaitTask(job, wait)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("GET /api/task/status", func(w http.ResponseWriter, r *http.Request) {
+		job := r.URL.Query().Get("job")
+		if job == "" {
+			writeErr(w, errors.New("falta job"))
+			return
+		}
+		wait := 30 * time.Second
+		if raw := r.URL.Query().Get("wait_ms"); raw != "" {
+			ms, _ := strconv.Atoi(raw)
+			wait = taskWait(ms)
+		}
+		res, err := d.WaitTask(job, wait)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("POST /api/task/cancel", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Job string `json:"job"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, err)
+			return
+		}
+		if body.Job == "" {
+			writeErr(w, errors.New("falta job"))
+			return
+		}
+		res, err := d.CancelTask(body.Job)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -636,6 +690,18 @@ func (d *Daemon) API() http.Handler {
 	})
 
 	return mux
+}
+
+// taskWait clamps a client-supplied wait in milliseconds to [0, 60 s], keeping
+// the HTTP wait below the client's 120 s timeout.
+func taskWait(ms int) time.Duration {
+	if ms < 0 {
+		ms = 0
+	}
+	if ms > 60000 {
+		ms = 60000
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 func (d *Daemon) pathFrom(r *http.Request) (string, error) {

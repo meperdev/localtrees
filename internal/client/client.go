@@ -45,21 +45,21 @@ func (c *Client) Health() error {
 // Resolve returns the instance for a path.
 func (c *Client) Resolve(path string) (daemon.Instance, error) {
 	var out daemon.Instance
-	err := c.get("/api/resolve", url.Values{"path": {path}}, &out)
+	err := c.get(context.Background(), "/api/resolve", url.Values{"path": {path}}, &out)
 	return out, err
 }
 
 // Instances returns every project at every worktree.
 func (c *Client) Instances() ([]daemon.Instance, error) {
 	var out []daemon.Instance
-	err := c.get("/api/instances", nil, &out)
+	err := c.get(context.Background(), "/api/instances", nil, &out)
 	return out, err
 }
 
 // Up starts services for the instance at path.
 func (c *Client) Up(path string, services []string) (daemon.Instance, error) {
 	var out daemon.Instance
-	err := c.post("/api/up", map[string]any{"path": path, "services": services}, &out)
+	err := c.post(context.Background(), "/api/up", map[string]any{"path": path, "services": services}, &out)
 	return out, err
 }
 
@@ -69,14 +69,14 @@ func (c *Client) Down(path string) (string, error) {
 	var out struct {
 		Notice string `json:"notice"`
 	}
-	err := c.post("/api/down", map[string]any{"path": path}, &out)
+	err := c.post(context.Background(), "/api/down", map[string]any{"path": path}, &out)
 	return out.Notice, err
 }
 
 // Routes returns the live route table.
 func (c *Client) Routes() ([]router.Route, error) {
 	var out []router.Route
-	err := c.get("/api/routes", nil, &out)
+	err := c.get(context.Background(), "/api/routes", nil, &out)
 	return out, err
 }
 
@@ -86,28 +86,37 @@ func (c *Client) Logs(path, service string, lines int) (string, error) {
 		Log string `json:"log"`
 	}
 	q := url.Values{"path": {path}, "service": {service}, "lines": {strconv.Itoa(lines)}}
-	err := c.get("/api/logs", q, &out)
+	err := c.get(context.Background(), "/api/logs", q, &out)
 	return out.Log, err
 }
 
-func (c *Client) get(path string, q url.Values, out any) error {
+func (c *Client) get(ctx context.Context, path string, q url.Values, out any) error {
 	u := "http://unix" + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
-	res, err := c.http.Get(u)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	res, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
 	return decode(res, out)
 }
 
-func (c *Client) post(path string, body any, out any) error {
+func (c *Client) post(ctx context.Context, path string, body any, out any) error {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	res, err := c.http.Post("http://unix"+path, "application/json", bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.http.Do(req)
 	if err != nil {
 		return err
 	}
@@ -131,13 +140,45 @@ func decode(res *http.Response, out any) error {
 	return json.NewDecoder(res.Body).Decode(out)
 }
 
-// Task runs a declared task and returns its output. Tasks can legitimately
-// take minutes (migrations, seeds), so this call gets its own timeout.
-func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
-	slow := &Client{http: &http.Client{Transport: c.http.Transport, Timeout: 15 * time.Minute}}
+// TaskStart starts a declared task and waits up to wait for it to finish. The
+// returned result is either final or State "running" with a Job id.
+func (c *Client) TaskStart(ctx context.Context, path, id string, wait time.Duration) (daemon.TaskResult, error) {
 	var out daemon.TaskResult
-	err := slow.post("/api/task", map[string]any{"path": path, "id": id}, &out)
+	body := map[string]any{"path": path, "id": id, "wait_ms": wait.Milliseconds()}
+	err := c.post(ctx, "/api/task", body, &out)
 	return out, err
+}
+
+// TaskWait waits up to wait for a task job to finish or advance.
+func (c *Client) TaskWait(ctx context.Context, job string, wait time.Duration) (daemon.TaskResult, error) {
+	var out daemon.TaskResult
+	q := url.Values{"job": {job}, "wait_ms": {strconv.FormatInt(wait.Milliseconds(), 10)}}
+	err := c.get(ctx, "/api/task/status", q, &out)
+	return out, err
+}
+
+// TaskCancel cancels a running task job and returns its final result.
+func (c *Client) TaskCancel(ctx context.Context, job string) (daemon.TaskResult, error) {
+	var out daemon.TaskResult
+	err := c.post(ctx, "/api/task/cancel", map[string]any{"job": job}, &out)
+	return out, err
+}
+
+// Task runs a declared task and blocks until it finishes, polling the job while
+// the daemon reports it running. Each HTTP call is bounded below the client
+// timeout; a task longer than one wait simply keeps polling.
+func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
+	res, err := c.TaskStart(context.Background(), path, id, 60*time.Second)
+	if err != nil {
+		return res, err
+	}
+	for res.State == "running" {
+		res, err = c.TaskWait(context.Background(), res.Job, 60*time.Second)
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
 }
 
 // Info is the daemon's identity, used to detect a daemon started with another
@@ -152,6 +193,6 @@ type Info struct {
 // Info reads the daemon identity.
 func (c *Client) Info() (Info, error) {
 	var out Info
-	err := c.get("/api/health", nil, &out)
+	err := c.get(context.Background(), "/api/health", nil, &out)
 	return out, err
 }
