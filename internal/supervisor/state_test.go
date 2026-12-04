@@ -75,10 +75,12 @@ func TestNewAdoptsALiveProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Up: %v", err)
 	}
-	t.Cleanup(func() { _ = syscall.Kill(-st.PID, syscall.SIGKILL) })
 
 	// m1 is abandoned without Down; m2 must adopt what it left behind.
 	m2 := New(ports.New(dir), filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
+	t.Cleanup(m2.waitBackground)
+	// Registered after the wait cleanup, so it runs first and the watcher ends.
+	t.Cleanup(func() { _ = syscall.Kill(-st.PID, syscall.SIGKILL) })
 
 	var adopted *Status
 	for _, s := range m2.List() {
@@ -176,6 +178,7 @@ func TestAdoptedExitIsDetected(t *testing.T) {
 
 	alloc2 := ports.New(dir)
 	m2 := New(alloc2, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
+	t.Cleanup(m2.waitBackground)
 	t.Cleanup(func() { _ = m2.Down(spec.Key) })
 
 	if err := syscall.Kill(-st.PID, syscall.SIGKILL); err != nil {
@@ -216,6 +219,7 @@ func TestAdoptedPortStaysLeased(t *testing.T) {
 
 	alloc2 := ports.New(dir)
 	m2 := New(alloc2, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
+	t.Cleanup(m2.waitBackground)
 	t.Cleanup(func() { _ = m2.Down(spec.Key) })
 
 	other, err := alloc2.Acquire("other", st.Port)

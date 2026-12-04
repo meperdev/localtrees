@@ -61,7 +61,7 @@ func (a *Allocator) Acquire(key string, prefer int) (int, error) {
 		return p, nil
 	}
 
-	p, err := freePortInRange()
+	p, err := a.freePortInRange()
 	if err != nil {
 		return 0, err
 	}
@@ -123,9 +123,21 @@ func portFree(p int) bool {
 	return true
 }
 
-func freePortInRange() (int, error) {
-	for i := 0; i < 200; i++ {
-		p := minPort + rand.Intn(maxPort-minPort+1)
+// nextPort yields a random candidate in the reserved range. It is a variable so
+// tests can inject a fixed sequence and prove the fallback skips live ports.
+var nextPort = func() int {
+	return minPort + rand.Intn(maxPort-minPort+1)
+}
+
+func (a *Allocator) freePortInRange() (int, error) {
+	const attempts = 200
+	for i := 0; i < attempts; i++ {
+		p := nextPort()
+		// A port live for another key is never free, even if nothing listens
+		// on it yet: handing it out twice breaks routing for both keys.
+		if _, taken := a.used[p]; taken {
+			continue
+		}
 		if portFree(p) {
 			return p, nil
 		}

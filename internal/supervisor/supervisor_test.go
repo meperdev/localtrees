@@ -21,7 +21,11 @@ func newManager(t *testing.T) (*Manager, *ports.Allocator, string) {
 	t.Helper()
 	dir := t.TempDir()
 	alloc := ports.New(dir)
-	return New(alloc, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json")), alloc, dir
+	m := New(alloc, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
+	// Registered before each test's own cleanups, so it runs after Down/kill but
+	// before t.TempDir removes the directory.
+	t.Cleanup(m.waitBackground)
+	return m, alloc, dir
 }
 
 func TestUpIsIdempotentAndSubstitutesPort(t *testing.T) {
@@ -388,6 +392,39 @@ func TestDownThenUpKeepsTheNewLease(t *testing.T) {
 	}
 }
 
+// A stale exit observation must never free the lease of a newer proc for the
+// same key. Many Down→Up cycles exercise the Wait goroutine racing with the
+// next Up; the check and the Release happen under the key lock.
+func TestDownUpCyclesKeepTheLatestLease(t *testing.T) {
+	m, alloc, _ := newManager(t)
+	work := t.TempDir()
+	spec := Spec{Key: "p//web", Project: "p", Service: "web", Cmd: "sleep 30", Dir: work}
+	t.Cleanup(func() { _ = m.Down(spec.Key) })
+
+	var last Status
+	for i := 0; i < 40; i++ {
+		if err := m.Down(spec.Key); err != nil {
+			t.Fatalf("cycle %d Down: %v", i, err)
+		}
+		st, err := m.Up(spec)
+		if err != nil {
+			t.Fatalf("cycle %d Up: %v", i, err)
+		}
+		last = st
+	}
+
+	// Another key asking for the latest proc's port must move: if a stale
+	// goroutine released that lease, this returns the port.
+	other, err := alloc.Acquire("other", last.Port)
+	if err != nil {
+		t.Fatalf("Acquire other: %v", err)
+	}
+	t.Cleanup(func() { alloc.Release("other") })
+	if other == last.Port {
+		t.Fatalf("port %d of the latest proc was released by a stale goroutine", last.Port)
+	}
+}
+
 func TestLogsArePrivate(t *testing.T) {
 	dir := t.TempDir()
 	logDir := filepath.Join(dir, "logs")
@@ -404,6 +441,7 @@ func TestLogsArePrivate(t *testing.T) {
 	}
 
 	m := New(ports.New(dir), logDir, filepath.Join(dir, "procs.json"))
+	t.Cleanup(m.waitBackground)
 	spec := Spec{
 		Key:     key,
 		Project: "p",

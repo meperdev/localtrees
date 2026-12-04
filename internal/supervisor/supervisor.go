@@ -61,6 +61,7 @@ type Manager struct {
 	procs     map[string]*proc
 	keyMu     map[string]*sync.Mutex // one mutex per key, guarded by mu
 	persistMu sync.Mutex             // serializes procs.json writes
+	bg        sync.WaitGroup         // Wait and adopted-watcher goroutines
 	alloc     *ports.Allocator
 	logDir    string
 	statePath string
@@ -159,13 +160,21 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	m.mu.Unlock()
 	m.persist()
 
+	m.bg.Add(1)
 	go func() {
+		defer m.bg.Done()
 		_ = c.Wait()
 		m.markExited(p, s.Key)
 	}()
 
 	return sn.status(), nil
 }
+
+// waitBackground blocks until every Wait and adopted-watcher goroutine has
+// finished. Tests call it before removing their temp dir so no late persist can
+// write into a directory that is already gone; production never needs it
+// because each goroutine ends with its process.
+func (m *Manager) waitBackground() { m.bg.Wait() }
 
 // Down stops the process group of key. It never signals a process it did not
 // start: the group was created by this daemon. It waits for the whole group,
@@ -191,7 +200,7 @@ func (m *Manager) Down(key string) error {
 	// aborts. groupAlive below covers the recycled-into-another-group case.
 	if p.token != "" {
 		if token, tokOK := procStartTime(pid); tokOK && token != p.token {
-			m.markExited(p, key)
+			m.markExitedLocked(p, key)
 			return nil
 		}
 	}
@@ -200,7 +209,7 @@ func (m *Manager) Down(key string) error {
 	if !groupAlive(pgid) {
 		// Nothing to signal. This also covers an already-exited process
 		// whose pid may have been recycled into an unrelated group.
-		m.markExited(p, key)
+		m.markExitedLocked(p, key)
 		return nil
 	}
 
@@ -210,13 +219,16 @@ func (m *Manager) Down(key string) error {
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		waitGroupDead(pgid, time.Second)
 	}
-	m.markExited(p, key)
+	m.markExitedLocked(p, key)
 	return nil
 }
 
-// markExited records the dead state and frees the live lease. The Wait
-// goroutine does the same; both are idempotent.
-func (m *Manager) markExited(p *proc, key string) {
+// markExitedLocked records the dead state and frees the live lease. The caller
+// must hold the key lock: the current-proc check and the Release then cannot be
+// interleaved by a concurrent Up that installs a newer proc for the same key.
+// Down calls it while already holding the lock; the Wait goroutine and the
+// adopted watcher call markExited, which takes the lock first.
+func (m *Manager) markExitedLocked(p *proc, key string) {
 	m.mu.Lock()
 	p.exited = true
 	current := m.procs[key] == p
@@ -227,6 +239,15 @@ func (m *Manager) markExited(p *proc, key string) {
 		m.alloc.Release(key)
 	}
 	m.persist()
+}
+
+// markExited serializes the exit observation with Up by taking the key lock
+// before markExitedLocked. It is idempotent: Down, the Wait goroutine and the
+// adopted watcher may all report the same exit.
+func (m *Manager) markExited(p *proc, key string) {
+	unlock := m.lockKey(key)
+	defer unlock()
+	m.markExitedLocked(p, key)
 }
 
 func waitGroupDead(pgid int, d time.Duration) {

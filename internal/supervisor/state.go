@@ -108,7 +108,11 @@ func (m *Manager) adopt() {
 		}
 		m.procs[key] = p
 		m.alloc.Adopt(key, r.Port)
-		go m.watchAdopted(key, p)
+		m.bg.Add(1)
+		go func() {
+			defer m.bg.Done()
+			m.watchAdopted(key, p)
+		}()
 	}
 	// Drop the records that were not adopted so the next start starts clean.
 	m.persist()
