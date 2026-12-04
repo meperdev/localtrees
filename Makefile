@@ -1,12 +1,15 @@
 BIN := bin/localtrees
 
-.PHONY: build test vet cap check clean
+.PHONY: build test fmt vet cap check clean
 
 build:
 	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BIN) ./cmd/localtrees
 
 test:
 	go test -race ./...
+
+fmt:
+	@out="$$(gofmt -l .)"; if [ -n "$$out" ]; then echo "gofmt needs to run on:"; echo "$$out"; exit 1; fi
 
 vet:
 	go vet ./...
@@ -16,7 +19,7 @@ vet:
 cap: build
 	sudo setcap cap_net_bind_service=+ep $(BIN)
 
-check: vet test
+check: fmt vet test
 
 clean:
 	rm -rf bin
