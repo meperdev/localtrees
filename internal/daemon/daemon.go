@@ -293,7 +293,7 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			Port:      s.Port,
 		})
 		if err != nil {
-			return Instance{}, errorf(CodeStartFailed, "service %q: %v", s.ID, err)
+			return Instance{}, errorf(CodeStartFailed, "service %q: %w", s.ID, err)
 		}
 	}
 

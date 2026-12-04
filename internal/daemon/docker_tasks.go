@@ -60,10 +60,10 @@ func (d *Daemon) ensureComposed(p config.Project, s config.Service) (string, str
 func (d *Daemon) composeUp(p config.Project, s config.Service) error {
 	gen, _, err := d.ensureComposed(p, s)
 	if err != nil {
-		return errorf(CodeStartFailed, "service %q: %v", s.ID, err)
+		return errorf(CodeStartFailed, "service %q: %w", s.ID, err)
 	}
 	if err := d.docker.Up(p.Dir, gen, composeProject(p.ID)); err != nil {
-		return errorf(CodeStartFailed, "service %q: %v", s.ID, err)
+		return errorf(CodeStartFailed, "service %q: %w", s.ID, err)
 	}
 	d.invalidateDocker(p.ID, s.ID)
 	return nil

@@ -11,14 +11,21 @@ import (
 type Error struct {
 	Code    string
 	Message string
+	// Cause is the wrapped error passed with %w to errorf, if any.
+	Cause error
 }
 
 // Error implements error.
 func (e *Error) Error() string { return e.Message }
 
-// errorf builds a coded error.
+// Unwrap exposes the wrapped cause so errors.Is and errors.As keep working.
+func (e *Error) Unwrap() error { return e.Cause }
+
+// errorf builds a coded error. It uses fmt.Errorf so a %w argument is kept as
+// the cause instead of being flattened into the message.
 func errorf(code, format string, args ...any) *Error {
-	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
+	wrapped := fmt.Errorf(format, args...)
+	return &Error{Code: code, Message: wrapped.Error(), Cause: errors.Unwrap(wrapped)}
 }
 
 // The closed set of daemon error codes.

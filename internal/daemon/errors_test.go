@@ -191,9 +191,24 @@ func TestAPIMalformedBodyHasCode(t *testing.T) {
 	}
 }
 
+func TestErrorUnwrapKeepsCause(t *testing.T) {
+	sentinel := errors.New("connection refused")
+	err := errorf(CodeStartFailed, "start failed: %w", sentinel)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("errors.Is did not reach the cause through %v", err)
+	}
+	var coded *Error
+	if !errors.As(err, &coded) {
+		t.Fatal("errors.As did not find *Error")
+	}
+	if coded.Code != CodeStartFailed {
+		t.Errorf("code = %q, want %q", coded.Code, CodeStartFailed)
+	}
+}
+
 // TestNoSpanishMessagesUnderInternal keeps the machine contract in English.
-// internal/mcp is excluded until its own migration lands; every other package
-// must not build an error message out of Spanish text.
+// Every package, internal/mcp included, must not build an error message out of
+// Spanish text.
 func TestNoSpanishMessagesUnderInternal(t *testing.T) {
 	root := filepath.Join("..", "..", "internal")
 	markers := []string{"á", "é", "í", "ó", "ú", "ñ", "¿", "¡", " no existe", "falta", "proyecto", "tarea", "servicio"}
@@ -213,7 +228,7 @@ func TestNoSpanishMessagesUnderInternal(t *testing.T) {
 			return err
 		}
 		for i, line := range strings.Split(string(raw), "\n") {
-			if !strings.Contains(line, "Errorf(") && !strings.Contains(line, "errors.New(") {
+			if !strings.Contains(line, "Errorf(") && !strings.Contains(line, "errors.New(") && !strings.Contains(line, "errorf(") {
 				continue
 			}
 			for _, marker := range markers {

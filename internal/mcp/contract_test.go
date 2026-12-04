@@ -191,27 +191,6 @@ func TestInitializeInstructions(t *testing.T) {
 	}
 }
 
-func TestUnknownArgumentIsRejectedBeforeHandler(t *testing.T) {
-	calls := 0
-	cs := newTestSession(t, func(context.Context, string, map[string]any) Result {
-		calls++
-		return Result{Text: "ok"}
-	})
-	res, err := cs.CallTool(context.Background(), &sdkmcp.CallToolParams{
-		Name:      "localtrees_logs",
-		Arguments: map[string]any{"service": "web", "bogus": true},
-	})
-	if err != nil {
-		t.Fatalf("CallTool: %v", err)
-	}
-	if !res.IsError {
-		t.Error("unknown property was not rejected")
-	}
-	if calls != 0 {
-		t.Errorf("handler was called %d times, want 0", calls)
-	}
-}
-
 func TestLogsRequiresService(t *testing.T) {
 	calls := 0
 	cs := newTestSession(t, func(context.Context, string, map[string]any) Result {

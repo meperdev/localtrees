@@ -13,6 +13,15 @@ const (
 	EffectRun   Effect = "run"
 )
 
+// Shared defaults for the logs and task budgets. The schemas and the handler
+// both use these so an omitted value cannot drift from what is advertised.
+const (
+	DefaultLogLines    = 80
+	DefaultMaxBytes    = 8192
+	DefaultWaitSeconds = 30
+	MaxWaitSeconds     = 55
+)
+
 // ToolDef is one advertised tool. It is the single source of truth for the
 // name, title, description, input schema and effect.
 type ToolDef struct {
@@ -91,13 +100,13 @@ func toolDefs() []ToolDef {
 		"pattern":     "^[0-9a-f]{16}$",
 		"description": "Job id from a running task.",
 	}
-	lines := map[string]any{"type": "integer", "minimum": 1, "maximum": 2000, "default": 80}
+	lines := map[string]any{"type": "integer", "minimum": 1, "maximum": 2000, "default": DefaultLogLines}
 	maxBytes := map[string]any{
-		"type": "integer", "minimum": 256, "maximum": 65536, "default": 8192,
+		"type": "integer", "minimum": 256, "maximum": 65536, "default": DefaultMaxBytes,
 		"description": "Output cap in bytes.",
 	}
 	wait := map[string]any{
-		"type": "integer", "minimum": 0, "maximum": 55, "default": 30,
+		"type": "integer", "minimum": 0, "maximum": MaxWaitSeconds, "default": DefaultWaitSeconds,
 		"description": "Seconds to wait.",
 	}
 	taskSchema := object(map[string]any{

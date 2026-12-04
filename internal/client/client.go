@@ -167,7 +167,7 @@ func decode(res *http.Response, out any) error {
 			apiErr.Code = e.Code
 		}
 		if apiErr.Code == "" {
-			apiErr.Code = "internal"
+			apiErr.Code = CodeInternal
 		}
 		if apiErr.Message == "" {
 			apiErr.Message = fmt.Sprintf("daemon answered %s", res.Status)
@@ -179,6 +179,13 @@ func decode(res *http.Response, out any) error {
 	}
 	return json.NewDecoder(res.Body).Decode(out)
 }
+
+// Codes that the client emits and the MCP contract also names.
+const (
+	CodeInternal     = "internal"
+	CodeTaskTimeout  = "task_timeout"
+	CodeTaskCanceled = "task_canceled"
+)
 
 // APIError is a coded error answered by the daemon. Code is stable; Message is
 // for humans.
@@ -245,12 +252,12 @@ func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
 	switch res.State {
 	case "timeout":
 		return res, &APIError{
-			Code:    "task_timeout",
+			Code:    CodeTaskTimeout,
 			Message: fmt.Sprintf("task %q exceeded its time limit", id),
 		}
 	case "canceled":
 		return res, &APIError{
-			Code:    "task_canceled",
+			Code:    CodeTaskCanceled,
 			Message: fmt.Sprintf("task %q was canceled", id),
 		}
 	}

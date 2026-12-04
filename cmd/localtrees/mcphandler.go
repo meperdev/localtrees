@@ -55,18 +55,18 @@ type mcpArgs struct {
 }
 
 // taskWait resolves the task's wait budget. nil means the argument was omitted
-// and the designed default applies; an explicit value is honoured and clamped
-// to the schema's [0,55] range.
+// and the shared default applies; an explicit value is honoured and clamped to
+// the schema range.
 func taskWait(p *int) time.Duration {
 	if p == nil {
-		return 30 * time.Second
+		return mcp.DefaultWaitSeconds * time.Second
 	}
 	v := *p
 	if v < 0 {
 		v = 0
 	}
-	if v > 55 {
-		v = 55
+	if v > mcp.MaxWaitSeconds {
+		v = mcp.MaxWaitSeconds
 	}
 	return time.Duration(v) * time.Second
 }
@@ -158,11 +158,11 @@ func (h *mcpHandler) handle(ctx context.Context, tool string, raw map[string]any
 		}
 		lines := a.Lines
 		if lines <= 0 {
-			lines = 80
+			lines = mcp.DefaultLogLines
 		}
 		maxBytes := a.MaxBytes
 		if maxBytes <= 0 {
-			maxBytes = 8192
+			maxBytes = mcp.DefaultMaxBytes
 		}
 		text, err := cl.Logs(path, a.Service, lines)
 		if err != nil {
@@ -198,7 +198,7 @@ func (h *mcpHandler) handle(ctx context.Context, tool string, raw map[string]any
 func runTask(ctx context.Context, cl *client.Client, path string, a mcpArgs) mcp.Result {
 	maxBytes := a.MaxBytes
 	if maxBytes <= 0 {
-		maxBytes = 8192
+		maxBytes = mcp.DefaultMaxBytes
 	}
 	wait := taskWait(a.Wait)
 

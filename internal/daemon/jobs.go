@@ -128,7 +128,7 @@ func (d *Daemon) resolveTask(path, id string) (config.Task, string, string, erro
 
 	if len(task.Needs) > 0 {
 		if _, err := d.Up(inst.Dir, task.Needs); err != nil {
-			return config.Task{}, "", "", errorf(CodeStartFailed, "starting dependencies of %q: %v", id, err)
+			return config.Task{}, "", "", errorf(CodeStartFailed, "starting dependencies of %q: %w", id, err)
 		}
 	}
 
