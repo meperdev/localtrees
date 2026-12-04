@@ -60,10 +60,10 @@ func (d *Daemon) ensureComposed(p config.Project, s config.Service) (string, str
 func (d *Daemon) composeUp(p config.Project, s config.Service) error {
 	gen, _, err := d.ensureComposed(p, s)
 	if err != nil {
-		return fmt.Errorf("servicio %q: %w", s.ID, err)
+		return errorf(CodeStartFailed, "service %q: %v", s.ID, err)
 	}
 	if err := d.docker.Up(p.Dir, gen, composeProject(p.ID)); err != nil {
-		return fmt.Errorf("servicio %q: %w", s.ID, err)
+		return errorf(CodeStartFailed, "service %q: %v", s.ID, err)
 	}
 	d.invalidateDocker(p.ID, s.ID)
 	return nil
@@ -75,11 +75,11 @@ func (d *Daemon) composeDown(p config.Project, s config.Service) error {
 		var err2 error
 		gen, _, err2 = d.ensureComposed(p, s)
 		if err2 != nil {
-			return fmt.Errorf("servicio %q: %w", s.ID, err2)
+			return fmt.Errorf("service %q: %w", s.ID, err2)
 		}
 	}
 	if err := d.docker.Down(p.Dir, gen, composeProject(p.ID)); err != nil {
-		return fmt.Errorf("servicio %q: %w", s.ID, err)
+		return fmt.Errorf("service %q: %w", s.ID, err)
 	}
 	d.invalidateDocker(p.ID, s.ID)
 	return nil
@@ -139,7 +139,7 @@ type TaskResult struct {
 
 // RunTask brings the task's dependencies up and blocks until it finishes. It
 // keeps the previous behaviour for existing callers: a task that hits its
-// limit returns the result plus the Spanish timeout error.
+// limit returns the result plus a timeout error.
 func (d *Daemon) RunTask(path, id string, timeout time.Duration) (TaskResult, error) {
 	limit := timeout
 	if limit <= 0 {
@@ -158,7 +158,7 @@ func (d *Daemon) RunTask(path, id string, timeout time.Duration) (TaskResult, er
 			continue
 		}
 		if res.State == "timeout" {
-			return res, fmt.Errorf("la tarea %q superó el tiempo límite de %s", id, limit)
+			return res, fmt.Errorf("task %q exceeded its time limit of %s", id, limit)
 		}
 		return res, nil
 	}

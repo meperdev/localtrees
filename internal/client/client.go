@@ -94,6 +94,19 @@ func (c *Client) Routes() ([]router.Route, error) {
 	return out, err
 }
 
+// Problems returns the config and route problems of the last rebuild. It is
+// always a slice, never nil.
+func (c *Client) Problems() ([]string, error) {
+	var out []string
+	if err := c.get(context.Background(), "/api/problems", nil, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out, nil
+}
+
 // Logs returns the tail of one service log.
 func (c *Client) Logs(path, service string, lines int) (string, error) {
 	var out struct {
@@ -144,19 +157,39 @@ func (c *Client) post(ctx context.Context, path string, body any, out any) error
 func decode(res *http.Response, out any) error {
 	defer res.Body.Close()
 	if res.StatusCode >= 400 {
+		apiErr := &APIError{Status: res.StatusCode}
 		var e struct {
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
-		if err := json.NewDecoder(res.Body).Decode(&e); err == nil && e.Error != "" {
-			return fmt.Errorf("%s", e.Error)
+		if err := json.NewDecoder(res.Body).Decode(&e); err == nil {
+			apiErr.Message = e.Error
+			apiErr.Code = e.Code
 		}
-		return fmt.Errorf("daemon respondió %s", res.Status)
+		if apiErr.Code == "" {
+			apiErr.Code = "internal"
+		}
+		if apiErr.Message == "" {
+			apiErr.Message = fmt.Sprintf("daemon answered %s", res.Status)
+		}
+		return apiErr
 	}
 	if out == nil {
 		return nil
 	}
 	return json.NewDecoder(res.Body).Decode(out)
 }
+
+// APIError is a coded error answered by the daemon. Code is stable; Message is
+// for humans.
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+// Error implements error.
+func (e *APIError) Error() string { return e.Message }
 
 // TaskStart starts a declared task and waits up to wait for it to finish. The
 // returned result is either final or State "running" with a Job id.
@@ -211,9 +244,15 @@ func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
 	}
 	switch res.State {
 	case "timeout":
-		return res, fmt.Errorf("la tarea %q superó el tiempo límite", id)
+		return res, &APIError{
+			Code:    "task_timeout",
+			Message: fmt.Sprintf("task %q exceeded its time limit", id),
+		}
 	case "canceled":
-		return res, fmt.Errorf("la tarea %q fue cancelada", id)
+		return res, &APIError{
+			Code:    "task_canceled",
+			Message: fmt.Sprintf("task %q was canceled", id),
+		}
 	}
 	return res, nil
 }

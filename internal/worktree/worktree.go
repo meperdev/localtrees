@@ -18,7 +18,7 @@ import (
 )
 
 // ErrNotRepo is returned when path is not inside a git work tree.
-var ErrNotRepo = errors.New("no es un repositorio git")
+var ErrNotRepo = errors.New("not a git repository")
 
 // Info describes one worktree.
 type Info struct {

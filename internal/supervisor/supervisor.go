@@ -136,7 +136,7 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	if err := c.Start(); err != nil {
 		f.Close()
 		m.alloc.Release(s.Key)
-		return Status{}, fmt.Errorf("arrancar %s: %w", s.Key, err)
+		return Status{}, fmt.Errorf("starting %s: %w", s.Key, err)
 	}
 	f.Close() // the child holds its own copy
 

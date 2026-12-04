@@ -116,5 +116,5 @@ func freePortInRange() (int, error) {
 			return p, nil
 		}
 	}
-	return 0, fmt.Errorf("no hay puerto libre en %d-%d", minPort, maxPort)
+	return 0, fmt.Errorf("no free port in %d-%d", minPort, maxPort)
 }

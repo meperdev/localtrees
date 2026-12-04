@@ -36,7 +36,7 @@ func (c *Client) resolve() {
 			c.prefix = []string{"sudo", "-n", "docker"}
 			return
 		}
-		c.err = errors.New("docker no responde y `sudo -n docker` tampoco: agregá tu usuario al grupo docker")
+		c.err = errors.New("docker is not responding and `sudo -n docker` is not either: add your user to the docker group")
 	})
 }
 
@@ -79,7 +79,7 @@ func (c *Client) Config(dir, file string) (map[string]any, error) {
 	}
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
-		return nil, fmt.Errorf("compose config de %s no es JSON: %w", file, err)
+		return nil, fmt.Errorf("compose config for %s is not JSON: %w", file, err)
 	}
 	return raw, nil
 }
@@ -92,7 +92,7 @@ func (c *Client) Config(dir, file string) (map[string]any, error) {
 func Isolate(raw map[string]any, projectName, containerName string, port int) (map[string]any, string, error) {
 	services, ok := raw["services"].(map[string]any)
 	if !ok || len(services) == 0 {
-		return nil, "", errors.New("el compose no declara servicios")
+		return nil, "", errors.New("the compose file declares no services")
 	}
 
 	selected := ""
@@ -105,14 +105,14 @@ func Isolate(raw map[string]any, projectName, containerName string, port int) (m
 			}
 		}
 		if selected == "" {
-			return nil, "", fmt.Errorf("el container %q no está en el compose", containerName)
+			return nil, "", fmt.Errorf("container %q is not in the compose file", containerName)
 		}
 	} else if len(services) == 1 {
 		for name := range services {
 			selected = name
 		}
 	} else {
-		return nil, "", errors.New("el compose tiene varios servicios: declarale 'container'")
+		return nil, "", errors.New("the compose file has several services: declare 'container'")
 	}
 
 	raw["name"] = projectName

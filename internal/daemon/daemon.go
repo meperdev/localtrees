@@ -162,11 +162,11 @@ func (d *Daemon) Rebuild() error { return d.rebuild() }
 // beats the whole repo, and a deeper declared dir beats its parent.
 func (d *Daemon) Resolve(path string) (Instance, error) {
 	if !filepath.IsAbs(path) {
-		return Instance{}, fmt.Errorf("path must be absolute: %s", path)
+		return Instance{}, errorf(CodeInvalidPath, "path must be absolute: %s", path)
 	}
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return Instance{}, err
+		return Instance{}, errorf(CodeConfigInvalid, "%v", err)
 	}
 
 	wt, wtErr := worktree.Resolve(path)
@@ -209,10 +209,10 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 	}
 
 	if len(store.Projects) == 0 {
-		return Instance{}, fmt.Errorf("no hay proyectos declarados en %s", d.cfgDir)
+		return Instance{}, errorf(CodeConfigInvalid, "no projects declared in %s", d.cfgDir)
 	}
 	if len(matches) == 0 {
-		return Instance{}, fmt.Errorf("ningún proyecto declarado contiene %s", path)
+		return Instance{}, errorf(CodeNotInProject, "no declared project contains %s", path)
 	}
 
 	best := matches[0].score
@@ -233,7 +233,7 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 			ids = append(ids, m.project.ID)
 		}
 		sort.Strings(ids)
-		return Instance{}, fmt.Errorf("ambiguous project for %s: %s", path, strings.Join(ids, ", "))
+		return Instance{}, errorf(CodeAmbiguousProject, "ambiguous project for %s: %s", path, strings.Join(ids, ", "))
 	}
 	return d.instance(chosen[0].project, chosen[0].wt, states(d.mgr.List())), nil
 }
@@ -251,15 +251,15 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return Instance{}, err
+		return Instance{}, errorf(CodeConfigInvalid, "%v", err)
 	}
 	p, ok := store.Projects[inst.Project]
 	if !ok {
-		return Instance{}, fmt.Errorf("proyecto %q desapareció de la config", inst.Project)
+		return Instance{}, errorf(CodeConfigInvalid, "project %q disappeared from config", inst.Project)
 	}
 
 	if bad := unknownService(p, only); bad != "" {
-		return Instance{}, fmt.Errorf("unknown service %q in %s", bad, p.ID)
+		return Instance{}, errorf(CodeUnknownService, "unknown service %q in %s", bad, p.ID)
 	}
 
 	for _, s := range p.Services {
@@ -280,7 +280,7 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			dir = filepath.Join(inst.Dir, s.Dir)
 		}
 		if !worktree.DirExists(dir) {
-			return Instance{}, fmt.Errorf("servicio %q: no existe el directorio %s", s.ID, dir)
+			return Instance{}, errorf(CodeStartFailed, "service %q: directory %s does not exist", s.ID, dir)
 		}
 		_, err := d.mgr.Up(supervisor.Spec{
 			Key:       key(inst.Project, inst.Worktree, s.ID),
@@ -293,7 +293,7 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			Port:      s.Port,
 		})
 		if err != nil {
-			return Instance{}, err
+			return Instance{}, errorf(CodeStartFailed, "service %q: %v", s.ID, err)
 		}
 	}
 
@@ -322,11 +322,11 @@ func (d *Daemon) Down(path string) (string, error) {
 	notice := ""
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return "", err
+		return "", errorf(CodeConfigInvalid, "%v", err)
 	}
 	if p, ok := store.Projects[inst.Project]; ok {
 		if keep, owner := d.keepDocker(inst.Project, inst.Worktree); keep {
-			notice = "dejo docker arriba, " + owner + " sigue usándolo"
+			notice = "docker left running: " + owner + " still uses it"
 		} else {
 			for _, s := range p.Services {
 				if s.Compose == "" {
@@ -350,7 +350,7 @@ func (d *Daemon) Logs(path, service string, lines int) (string, error) {
 	k := key(inst.Project, inst.Worktree, service)
 	logPath, ok := d.mgr.LogPath(k)
 	if !ok {
-		return "", fmt.Errorf("%s no está corriendo", k)
+		return "", errorf(CodeServiceNotRunning, "%s is not running", k)
 	}
 	return tail(logPath, lines)
 }
@@ -366,7 +366,7 @@ func (d *Daemon) rebuild() error {
 
 	store, problems, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return err
+		return errorf(CodeConfigInvalid, "%v", err)
 	}
 
 	live := states(d.mgr.List())
@@ -692,11 +692,11 @@ func (d *Daemon) API() http.Handler {
 			Services []string `json:"services"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Path == "" {
-			writeErr(w, errors.New("falta path"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing path"))
 			return
 		}
 		inst, err := d.Up(body.Path, body.Services)
@@ -712,11 +712,11 @@ func (d *Daemon) API() http.Handler {
 			Path string `json:"path"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Path == "" {
-			writeErr(w, errors.New("falta path"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing path"))
 			return
 		}
 		notice, err := d.Down(body.Path)
@@ -757,11 +757,11 @@ func (d *Daemon) API() http.Handler {
 			WaitMS *int   `json:"wait_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Path == "" || body.ID == "" {
-			writeErr(w, errors.New("faltan path e id"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing path and id"))
 			return
 		}
 		wait := 30 * time.Second
@@ -784,7 +784,7 @@ func (d *Daemon) API() http.Handler {
 	mux.HandleFunc("GET /api/task/status", func(w http.ResponseWriter, r *http.Request) {
 		job := r.URL.Query().Get("job")
 		if job == "" {
-			writeErr(w, errors.New("falta job"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing job"))
 			return
 		}
 		wait := 30 * time.Second
@@ -805,11 +805,11 @@ func (d *Daemon) API() http.Handler {
 			Job string `json:"job"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Job == "" {
-			writeErr(w, errors.New("falta job"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing job"))
 			return
 		}
 		res, err := d.CancelTask(body.Job)
@@ -846,8 +846,4 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeErr(w http.ResponseWriter, err error) {
-	writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 }

@@ -1,6 +1,8 @@
 package client
 
 import (
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -41,8 +43,15 @@ func fakeTaskServer(t *testing.T, body string) string {
 func TestTaskReportsTimeoutAsError(t *testing.T) {
 	sock := fakeTaskServer(t, `{"state":"timeout","exit":-1,"output":"partial","job":"j1"}`)
 	res, err := New(sock).Task("/x", "t")
-	if err == nil || !strings.Contains(err.Error(), "tiempo límite") {
-		t.Fatalf("err = %v, want a timeout error", err)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v, want an *APIError", err)
+	}
+	if apiErr.Code != "task_timeout" {
+		t.Errorf("code = %q, want task_timeout", apiErr.Code)
+	}
+	if want := `task "t" exceeded its time limit`; apiErr.Message != want {
+		t.Errorf("message = %q, want %q", apiErr.Message, want)
 	}
 	if res.Output != "partial" {
 		t.Errorf("output = %q, want partial", res.Output)
@@ -52,11 +61,59 @@ func TestTaskReportsTimeoutAsError(t *testing.T) {
 func TestTaskReportsCancelAsError(t *testing.T) {
 	sock := fakeTaskServer(t, `{"state":"canceled","exit":-1,"output":"stopped","job":"j2"}`)
 	res, err := New(sock).Task("/x", "t")
-	if err == nil || !strings.Contains(err.Error(), "cancelada") {
-		t.Fatalf("err = %v, want a canceled error", err)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v, want an *APIError", err)
+	}
+	if apiErr.Code != "task_canceled" {
+		t.Errorf("code = %q, want task_canceled", apiErr.Code)
+	}
+	if want := `task "t" was canceled`; apiErr.Message != want {
+		t.Errorf("message = %q, want %q", apiErr.Message, want)
 	}
 	if res.Output != "stopped" {
 		t.Errorf("output = %q, want stopped", res.Output)
+	}
+}
+
+func TestDecodeReturnsAPIError(t *testing.T) {
+	res := &http.Response{
+		StatusCode: http.StatusNotFound,
+		Status:     "404 Not Found",
+		Body:       io.NopCloser(strings.NewReader(`{"error":"x","code":"not_in_project"}`)),
+	}
+	err := decode(res, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v, want an *APIError", err)
+	}
+	if apiErr.Code != "not_in_project" {
+		t.Errorf("code = %q, want not_in_project", apiErr.Code)
+	}
+	if apiErr.Status != http.StatusNotFound {
+		t.Errorf("status = %d, want 404", apiErr.Status)
+	}
+	if apiErr.Message != "x" {
+		t.Errorf("message = %q, want x", apiErr.Message)
+	}
+}
+
+func TestDecodeDefaultsMissingCodeToInternal(t *testing.T) {
+	res := &http.Response{
+		StatusCode: http.StatusInternalServerError,
+		Status:     "500 Internal Server Error",
+		Body:       io.NopCloser(strings.NewReader(`{"error":"boom"}`)),
+	}
+	err := decode(res, nil)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("err = %v, want an *APIError", err)
+	}
+	if apiErr.Code != "internal" {
+		t.Errorf("code = %q, want internal", apiErr.Code)
+	}
+	if apiErr.Message != "boom" {
+		t.Errorf("message = %q, want boom", apiErr.Message)
 	}
 }
 

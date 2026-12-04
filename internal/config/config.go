@@ -63,7 +63,7 @@ func (p Project) TaskList() ([]Task, error) {
 	}
 	var out []Task
 	if err := json.Unmarshal(p.Tasks, &out); err != nil {
-		return nil, fmt.Errorf("%s: tasks inválidas: %w", p.ID, err)
+		return nil, fmt.Errorf("%s: invalid tasks: %w", p.ID, err)
 	}
 	return out, nil
 }
@@ -189,7 +189,7 @@ func (s *Store) Selected(id string) ([]Project, error) {
 	if id != "" {
 		p, ok := s.Projects[id]
 		if !ok {
-			return nil, fmt.Errorf("no existe el proyecto %q en %s", id, s.Dir)
+			return nil, fmt.Errorf("project %q does not exist in %s", id, s.Dir)
 		}
 		return []Project{p}, nil
 	}
