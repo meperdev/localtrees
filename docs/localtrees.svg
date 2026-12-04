@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="LocalTrees">
+  <rect width="128" height="128" rx="28" fill="#0f1a15"/>
+  <path d="M64 106V62M64 62 34 34M64 62l30-28M64 62V26" fill="none" stroke="#8ce0b0" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="34" cy="30" r="9" fill="#e8fff2"/>
+  <circle cx="64" cy="22" r="9" fill="#e8fff2"/>
+  <circle cx="94" cy="30" r="9" fill="#e8fff2"/>
+</svg>

@@ -1,9 +1,9 @@
-BIN := bin/devstack
+BIN := bin/localtrees
 
 .PHONY: build test vet cap check clean
 
 build:
-	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BIN) ./cmd/devstack
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o $(BIN) ./cmd/localtrees
 
 test:
 	go test ./...
@@ -21,7 +21,7 @@ check: vet test
 clean:
 	rm -rf bin
 
-# Deliberately no `install` target: ~/.local/bin/devstack is still the bash
-# CLI that runs the real projects. Overwriting it before docker services and
-# declared tasks exist would break MeperPOS. Install by hand when the gap is
-# closed.
+# Deliberately no `install` target while the handoff is open (orphans, health
+# wait, systemd). This binary is separate from the legacy bash CLI in
+# ~/.local/bin/devstack, so installing it by hand no longer collides with the
+# Omarchy plugin.

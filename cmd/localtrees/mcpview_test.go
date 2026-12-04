@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"devstack/internal/daemon"
-	"devstack/internal/router"
+	"localtrees/internal/daemon"
+	"localtrees/internal/router"
 )
 
 func sample() daemon.Instance {

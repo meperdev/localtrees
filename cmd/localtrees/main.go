@@ -1,4 +1,4 @@
-// Command devstack is the user-facing entrypoint for devstackd.
+// Command localtrees is the user-facing entrypoint for localtreesd.
 //
 // One static binary, no runtime dependencies. The daemon owns the route table,
 // the port leases and the processes; the CLI and the MCP server are thin
@@ -22,9 +22,9 @@ import (
 	"syscall"
 	"time"
 
-	"devstack/internal/client"
-	"devstack/internal/daemon"
-	"devstack/internal/mcp"
+	"localtrees/internal/client"
+	"localtrees/internal/daemon"
+	"localtrees/internal/mcp"
 )
 
 const version = "0.2.0-dev"
@@ -35,7 +35,7 @@ func main() {
 		if errors.As(err, &ec) {
 			os.Exit(int(ec))
 		}
-		fmt.Fprintf(os.Stderr, "devstack: %v\n", err)
+		fmt.Fprintf(os.Stderr, "localtrees: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -79,7 +79,7 @@ func run(args []string) error {
 	case "bar":
 		return cmdBar(args[1:])
 	case "version", "-v", "--version":
-		fmt.Println("devstack", version)
+		fmt.Println("localtrees", version)
 		return nil
 	case "help", "-h", "--help":
 		usage()
@@ -91,27 +91,27 @@ func run(args []string) error {
 }
 
 func usage() {
-	fmt.Print(`devstack — ruteo local por hostname para worktrees en paralelo
+	fmt.Print(`localtrees — ruteo local por hostname para worktrees en paralelo
 
-  devstack up       [--path DIR] [--service id]...   levanta el stack del worktree
-  devstack down     [--path DIR]                     lo baja
-  devstack status   [--path DIR] [--json]            estado por servicio
-  devstack resolve  [--path DIR] [--json]            proyecto + worktree + URLs
-  devstack url      [--path DIR] [--service id]      la URL de esta sesión
-  devstack open     [--path DIR]                     levanta y abre el navegador
-  devstack routes   [--json]                         tabla de rutas viva
-  devstack logs     [--path DIR] [--service id] [--lines N]
-  devstack tasks    [--path DIR]                       tareas declaradas
-  devstack task     <id> [--path DIR]                  corre una tarea
-  devstack ui                                        abre el dashboard
-  devstack switch   [--list] [--print]               rota entre worktrees vivos
-  devstack bar      [--format plain|waybar|json]     salida para la barra
-  devstack mcp                                       servidor MCP por stdio
-  devstack mcp-config                                snippets para registrar el MCP
-  devstack serve    [--port 80] [--bind 127.0.0.1]   el daemon
-  devstack version
+  localtrees up       [--path DIR] [--service id]...   levanta el stack del worktree
+  localtrees down     [--path DIR]                     lo baja
+  localtrees status   [--path DIR] [--json]            estado por servicio
+  localtrees resolve  [--path DIR] [--json]            proyecto + worktree + URLs
+  localtrees url      [--path DIR] [--service id]      la URL de esta sesión
+  localtrees open     [--path DIR]                     levanta y abre el navegador
+  localtrees routes   [--json]                         tabla de rutas viva
+  localtrees logs     [--path DIR] [--service id] [--lines N]
+  localtrees tasks    [--path DIR]                       tareas declaradas
+  localtrees task     <id> [--path DIR]                  corre una tarea
+  localtrees ui                                        abre el dashboard
+  localtrees switch   [--list] [--print]               rota entre worktrees vivos
+  localtrees bar      [--format plain|waybar|json]     salida para la barra
+  localtrees mcp                                       servidor MCP por stdio
+  localtrees mcp-config                                snippets para registrar el MCP
+  localtrees serve    [--port 80] [--bind 127.0.0.1]   el daemon
+  localtrees version
 
-El dashboard vive en http://devstack.localhost y no depende de ningún
+El dashboard vive en http://localtrees.localhost y no depende de ningún
 entorno de escritorio: es la superficie visual primaria. "bar" es un
 adaptador para waybar/polybar/i3blocks, no un requisito.
 
@@ -140,6 +140,11 @@ func (c *common) configDir() string {
 	if c.config != "" {
 		return c.config
 	}
+	if env := os.Getenv("LOCALTREES_CONFIG"); env != "" {
+		return env
+	}
+	// DEVDATA_CONFIG is the historical override; keep honouring it so an
+	// existing shell profile does not silently stop working.
 	if env := os.Getenv("DEVDATA_CONFIG"); env != "" {
 		return env
 	}
@@ -147,11 +152,22 @@ func (c *common) configDir() string {
 	if base == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "devstack"
+			return "localtrees"
 		}
 		base = filepath.Join(home, ".config")
 	}
-	return filepath.Join(base, "devstack")
+	canonical := filepath.Join(base, "localtrees")
+	if _, err := os.Stat(canonical); err == nil {
+		return canonical
+	}
+	// Read the legacy devstack directory only while the canonical one does
+	// not exist. Nothing is migrated or rewritten.
+	if legacy := filepath.Join(base, "devstack"); legacy != canonical {
+		if _, err := os.Stat(legacy); err == nil {
+			return legacy
+		}
+	}
+	return canonical
 }
 
 func (c *common) targetPath() (string, error) {
@@ -167,14 +183,14 @@ func (c *common) targetPath() (string, error) {
 
 func runtimeDir() string {
 	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
-		return filepath.Join(base, "devstack")
+		return filepath.Join(base, "localtrees")
 	}
-	return filepath.Join(os.TempDir(), "devstack-"+strconv.Itoa(os.Getuid()))
+	return filepath.Join(os.TempDir(), "localtrees-"+strconv.Itoa(os.Getuid()))
 }
 
-func socketPath() string { return filepath.Join(runtimeDir(), "devstackd.sock") }
+func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock") }
 
-// ensureDaemon starts `devstack serve` detached when nobody answers, so every
+// ensureDaemon starts `localtrees serve` detached when nobody answers, so every
 // command works on a cold machine without the user managing a background job.
 //
 // A running daemon is reused only when it serves the same config dir and the
@@ -186,7 +202,7 @@ func ensureDaemon(c *common) (*client.Client, error) {
 		if info.Config == c.configDir() && info.Port == c.port {
 			return cl, nil
 		}
-		fmt.Fprintf(os.Stderr, "devstack: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
+		fmt.Fprintf(os.Stderr, "localtrees: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
 			info.Config, info.Port, c.configDir(), c.port)
 		if info.PID > 0 {
 			_ = syscall.Kill(info.PID, syscall.SIGTERM)
@@ -275,7 +291,7 @@ func cmdServe(args []string) error {
 	proxySrv := &http.Server{Handler: d.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	apiSrv := &http.Server{Handler: d.API(), ReadHeaderTimeout: 10 * time.Second}
 
-	fmt.Printf("devstack %s — proxy :%d, socket %s\n", version, c.port, sock)
+	fmt.Printf("localtrees %s — proxy :%d, socket %s\n", version, c.port, sock)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -292,7 +308,7 @@ func cmdServe(args []string) error {
 	case <-ctx.Done():
 	}
 
-	fmt.Println("devstack: cerrando")
+	fmt.Println("localtrees: cerrando")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = apiSrv.Shutdown(shutdownCtx)
@@ -348,9 +364,9 @@ func cmdDown(args []string) error {
 		return err
 	}
 	if notice != "" {
-		fmt.Fprintln(os.Stderr, "devstack: "+notice)
+		fmt.Fprintln(os.Stderr, "localtrees: "+notice)
 	}
-	fmt.Println("devstack: bajado")
+	fmt.Println("localtrees: bajado")
 	return nil
 }
 
@@ -406,7 +422,7 @@ func cmdURL(args []string) error {
 	}
 	if *service == "" {
 		if inst.URL == "" {
-			return fmt.Errorf("%s no tiene servicios con URL; corré: devstack up", inst.Project)
+			return fmt.Errorf("%s no tiene servicios con URL; corré: localtrees up", inst.Project)
 		}
 		fmt.Println(inst.URL)
 		return nil
@@ -414,7 +430,7 @@ func cmdURL(args []string) error {
 	for _, sv := range inst.Services {
 		if sv.ID == *service {
 			if sv.URL == "" {
-				return fmt.Errorf("%s no está levantado; corré: devstack up --service %s", *service, *service)
+				return fmt.Errorf("%s no está levantado; corré: localtrees up --service %s", *service, *service)
 			}
 			fmt.Println(sv.URL)
 			return nil
@@ -447,7 +463,7 @@ func cmdOpen(args []string) error {
 	}
 	fmt.Println(inst.URL)
 	if err := tryOpen(inst.URL); err != nil {
-		fmt.Fprintf(os.Stderr, "devstack: abrí la URL a mano (%v)\n", err)
+		fmt.Fprintf(os.Stderr, "localtrees: abrí la URL a mano (%v)\n", err)
 	}
 	return nil
 }
@@ -471,7 +487,7 @@ func cmdRoutes(args []string) error {
 		return encode(routes)
 	}
 	if len(routes) == 0 {
-		fmt.Println("sin rutas vivas: corré `devstack up` en algún worktree")
+		fmt.Println("sin rutas vivas: corré `localtrees up` en algún worktree")
 		return nil
 	}
 	for _, r := range routes {
@@ -573,7 +589,7 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 	return func(name string, raw json.RawMessage) (string, error) {
 		// The guide is static: it must answer even when the daemon cannot
 		// start, otherwise a broken setup cannot be diagnosed from the agent.
-		if name == "devstack_guide" {
+		if name == "localtrees_guide" {
 			return mcp.Guide, nil
 		}
 
@@ -601,49 +617,49 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 		}
 
 		switch name {
-		case "devstack_resolve":
+		case "localtrees_resolve":
 			inst, err := cl.Resolve(path)
 			if err != nil {
 				return "", err
 			}
 			return encodeCompact(instanceView(inst, true))
 
-		case "devstack_status":
+		case "localtrees_status":
 			inst, err := cl.Resolve(path)
 			if err != nil {
 				return "", err
 			}
 			return encodeCompact(instanceView(inst, false))
 
-		case "devstack_url":
+		case "localtrees_url":
 			inst, err := cl.Resolve(path)
 			if err != nil {
 				return "", err
 			}
 			if a.Service == "" {
 				if inst.URL == "" {
-					return "", fmt.Errorf("%s no tiene URL: corré devstack_up", inst.Project)
+					return "", fmt.Errorf("%s no tiene URL: corré localtrees_up", inst.Project)
 				}
 				return inst.URL, nil
 			}
 			for _, sv := range inst.Services {
 				if sv.ID == a.Service {
 					if sv.URL == "" {
-						return "", fmt.Errorf("%s no está levantado: corré devstack_up", a.Service)
+						return "", fmt.Errorf("%s no está levantado: corré localtrees_up", a.Service)
 					}
 					return sv.URL, nil
 				}
 			}
 			return "", fmt.Errorf("servicio %q no existe", a.Service)
 
-		case "devstack_up":
+		case "localtrees_up":
 			inst, err := cl.Up(path, a.Services)
 			if err != nil {
 				return "", err
 			}
 			return encodeCompact(instanceView(inst, true))
 
-		case "devstack_down":
+		case "localtrees_down":
 			notice, err := cl.Down(path)
 			if err != nil {
 				return "", err
@@ -653,12 +669,12 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 			}
 			return "bajado", nil
 
-		case "devstack_logs":
+		case "localtrees_logs":
 			return cl.Logs(path, a.Service, a.Lines)
 
-		case "devstack_task":
+		case "localtrees_task":
 			if a.ID == "" {
-				return "", errors.New("falta id de tarea; devstack_resolve las lista")
+				return "", errors.New("falta id de tarea; localtrees_resolve las lista")
 			}
 			res, err := cl.Task(path, a.ID)
 			if err != nil {
@@ -670,7 +686,7 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 			}
 			return out, nil
 
-		case "devstack_routes":
+		case "localtrees_routes":
 			routes, err := cl.Routes()
 			if err != nil {
 				return "", err
@@ -696,37 +712,37 @@ func mcpTools() []mcp.Tool {
 
 	return []mcp.Tool{
 		{
-			Name:        "devstack_guide",
+			Name:        "localtrees_guide",
 			Description: "Guía completa: secuencias, config, errores y límites. No requiere el daemon.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
-			Name:        "devstack_resolve",
+			Name:        "localtrees_resolve",
 			Description: "Proyecto, worktree, servicios y tareas del directorio actual. Usalo antes de arrancar cualquier dev server.",
 			InputSchema: schema(nil),
 		},
 		{
-			Name:        "devstack_url",
+			Name:        "localtrees_url",
 			Description: "La URL pública del worktree actual. Es lo que se le pasa al usuario: nunca un puerto.",
 			InputSchema: schema(map[string]any{"service": map[string]any{"type": "string", "description": "id (default: el principal)"}}),
 		},
 		{
-			Name:        "devstack_up",
+			Name:        "localtrees_up",
 			Description: "Levanta el stack del worktree actual y publica sus hostnames. Idempotente.",
 			InputSchema: schema(map[string]any{"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids (default: todos)"}}),
 		},
 		{
-			Name:        "devstack_down",
+			Name:        "localtrees_down",
 			Description: "Baja el stack del worktree actual. Nunca toca procesos ajenos.",
 			InputSchema: schema(nil),
 		},
 		{
-			Name:        "devstack_status",
+			Name:        "localtrees_status",
 			Description: "Estado por servicio, sin tareas: up, starting, exited, down, external.",
 			InputSchema: schema(nil),
 		},
 		{
-			Name:        "devstack_logs",
+			Name:        "localtrees_logs",
 			Description: "Últimas líneas del log de un servicio. Es el paso siguiente a un exited.",
 			InputSchema: schema(map[string]any{
 				"service": map[string]any{"type": "string", "description": "id del servicio"},
@@ -734,12 +750,12 @@ func mcpTools() []mcp.Tool {
 			}),
 		},
 		{
-			Name:        "devstack_task",
+			Name:        "localtrees_task",
 			Description: "Corre una tarea declarada (seed, migrate) levantando sus dependencias. Devuelve salida y código de salida.",
 			InputSchema: schema(map[string]any{"id": map[string]any{"type": "string", "description": "id de la tarea"}}),
 		},
 		{
-			Name:        "devstack_routes",
+			Name:        "localtrees_routes",
 			Description: "Qué hostnames responden hoy, de todos los proyectos y worktrees.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
@@ -754,7 +770,7 @@ func cmdMCPConfig() error {
 	fmt.Printf(`OpenCode (~/.config/opencode/opencode.json):
 
   "mcp": {
-    "devstack": {
+    "localtrees": {
       "type": "local",
       "command": [%q, "mcp"],
       "enabled": true

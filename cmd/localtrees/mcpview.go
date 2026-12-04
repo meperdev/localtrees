@@ -3,8 +3,8 @@ package main
 import (
 	"encoding/json"
 
-	"devstack/internal/daemon"
-	"devstack/internal/router"
+	"localtrees/internal/daemon"
+	"localtrees/internal/router"
 )
 
 // The MCP pays for every byte on every call, so agents get a projection of the
@@ -33,7 +33,7 @@ type mcpRoute struct {
 }
 
 // instanceView projects an instance. Tasks are ids only: the agent does not
-// schedule needs, devstack does, and three task objects cost four times as
+// schedule needs, localtrees does, and three task objects cost four times as
 // much as three strings.
 func instanceView(inst daemon.Instance, withTasks bool) mcpInstance {
 	out := mcpInstance{

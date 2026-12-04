@@ -1,4 +1,4 @@
-// Package router is the core of devstackd: a host-based reverse proxy that
+// Package router is the core of localtreesd: a host-based reverse proxy that
 // maps a stable hostname per worktree to an ephemeral backend port.
 //
 // The contract that matters is that backends are addressed only by hostname.
@@ -82,7 +82,7 @@ func newProxy(target *url.URL, host string) *httputil.ReverseProxy {
 			log.Printf("proxy %s -> %s: %v", host, target, err)
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadGateway)
-			fmt.Fprintf(w, "devstack: %s no responde (%s)\n%s\n", target, host, err)
+			fmt.Fprintf(w, "localtrees: %s no responde (%s)\n%s\n", target, host, err)
 		},
 	}
 }
@@ -121,7 +121,7 @@ func (t *Table) Handler() http.Handler {
 		if !ok {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
-			fmt.Fprintf(w, "devstack: no hay ruta para %q\n\nhosts declarados:\n", r.Host)
+			fmt.Fprintf(w, "localtrees: no hay ruta para %q\n\nhosts declarados:\n", r.Host)
 			for _, rt := range t.order {
 				fmt.Fprintf(w, "  http://%s -> %s\n", rt.Host, rt.Target)
 			}

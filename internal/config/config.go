@@ -1,6 +1,7 @@
-// Package config reads the on-disk devstack project schema
-// (~/.config/devstack/<id>.json) so the Go daemon can consume the configs the
-// bash CLI already wrote. Nothing is migrated or rewritten.
+// Package config reads the on-disk localtrees project schema
+// (~/.config/localtrees/<id>.json) so the daemon can consume the configs the
+// legacy bash devstack CLI already wrote. Nothing is migrated or rewritten;
+// the caller resolves the directory (including the legacy fallback).
 package config
 
 import (

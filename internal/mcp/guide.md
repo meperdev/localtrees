@@ -1,4 +1,4 @@
-# devstack — guía operativa
+# LocalTrees — guía operativa
 
 Referencia que el agente lee cuando el contrato corto no alcanza. Todo lo de acá
 se ejecuta con las tools del MCP; no hay comandos de shell que hagan falta.
@@ -17,38 +17,38 @@ repo conviven sin que nadie elija puertos.
 
 Cuando el puerto declarado en la config está libre, se respeta. Si otro worktree
 lo tomó, ese worktree se mueve a uno libre. Si lo tiene un proceso ajeno,
-devstack no lo mata.
+localtrees no lo mata.
 
 ## Secuencias por intención
 
 ### Levantar y dar la URL
 ```
-devstack_resolve -> {"project":"meperpos","services":[{"id":"api","state":"down"}],"tasks":["seed","migrate"]}
-devstack_up      -> {"project":"meperpos","url":"http://meperpos.localhost","services":[{"id":"api","state":"starting","url":"http://api.meperpos.localhost"}]}
-devstack_url     -> "http://meperpos.localhost"
+localtrees_resolve -> {"project":"meperpos","services":[{"id":"api","state":"down"}],"tasks":["seed","migrate"]}
+localtrees_up      -> {"project":"meperpos","url":"http://meperpos.localhost","services":[{"id":"api","state":"starting","url":"http://api.meperpos.localhost"}]}
+localtrees_url     -> "http://meperpos.localhost"
 ```
 
-`devstack_up` devuelve antes de que los procesos terminen de compilar. Si el
-usuario pregunta "¿ya está?", `devstack_status` es la respuesta; no vuelvas a
+`localtrees_up` devuelve antes de que los procesos terminen de compilar. Si el
+usuario pregunta "¿ya está?", `localtrees_status` es la respuesta; no vuelvas a
 llamar `up`.
 
 ### Diagnosticar
 ```
-devstack_status -> {"project":"meperpos","services":[{"id":"api","state":"exited"}]}
-devstack_logs {service: "api"}      -> últimas 80 líneas
+localtrees_status -> {"project":"meperpos","services":[{"id":"api","state":"exited"}]}
+localtrees_logs {service: "api"}      -> últimas 80 líneas
 ```
 `exited` + log con `not found` = dependencia faltante. Es un problema del
-proyecto, no de devstack: decilo con el error exacto.
+proyecto, no de localtrees: decilo con el error exacto.
 
 ### Ver todo lo que corre en la máquina
 ```
-devstack_routes -> [{"host":"api.meperpos.localhost","project":"meperpos","service":"api"}]
+localtrees_routes -> [{"host":"api.meperpos.localhost","project":"meperpos","service":"api"}]
 ```
 Sirve para responder "¿qué tengo levantado?" entre proyectos, no solo el actual.
 
 ### Correr una tarea
 ```
-devstack_task {id: "seed"}
+localtrees_task {id: "seed"}
 ```
 Levanta los `needs` antes. Devuelve `{exit, output}`. Si `exit != 0`, mostrale al
 usuario el output; no lo resumas de más.
@@ -61,7 +61,9 @@ sesión, que normalmente ya es el correcto.
 
 ## Config
 
-`~/.config/devstack/<proyecto>.json`. Un archivo por proyecto.
+`~/.config/localtrees/<proyecto>.json`. Un archivo por proyecto. Si el
+directorio canónico no existe todavía, LocalTrees lee `~/.config/devstack`
+como compatibilidad de solo lectura: no migra ni reescribe nada.
 
 ```json
 {
@@ -84,7 +86,7 @@ sesión, que normalmente ya es el correcto.
 
 - `cmd` → proceso supervisado con puerto asignado.
 - `compose` → contenedor docker en un proyecto compose aislado
-  (`devstack-<proyecto>`), sin `container_name` fijo, con volúmenes y redes
+  (`localtrees-<proyecto>`), sin `container_name` fijo, con volúmenes y redes
   propios.
 - `open: true` → ese servicio es la URL principal del worktree.
 - `{port}` en `cmd` o `health` se reemplaza por el puerto asignado.
@@ -95,12 +97,12 @@ No existe tool para declarar proyectos: si falta uno, se edita el JSON.
 
 | Síntoma | Causa | Respuesta |
 |---|---|---|
-| `devstack_url` → "no tiene URL" | nada levantado | `devstack_up` |
-| 502 en el hostname | proceso caído | `devstack_status` + `devstack_logs` |
-| 404 "no hay ruta" | hostname inválido o sin stack | `devstack_routes` |
+| `localtrees_url` → "no tiene URL" | nada levantado | `localtrees_up` |
+| 502 en el hostname | proceso caído | `localtrees_status` + `localtrees_logs` |
+| 404 "no hay ruta" | hostname inválido o sin stack | `localtrees_routes` |
 | `exited` al instante | dependencias o compilación | leer el log, no reintentar |
 | `starting` para siempre | health inalcanzable | revisar el log y la URL de health |
-| "no hay proyectos declarados en …" | config vacía o `DEVDATA_CONFIG` distinto | revisar `~/.config/devstack` |
+| "no hay proyectos declarados en …" | config vacía o `LOCALTREES_CONFIG`/`DEVDATA_CONFIG` distinto | revisar `~/.config/localtrees` |
 | "reinicio el daemon" en stderr | el daemon tenía otra config | es automático, no requiere acción |
 
 ## Límites del sistema
@@ -109,5 +111,5 @@ No existe tool para declarar proyectos: si falta uno, se edita el JSON.
 - `down` nunca borra volúmenes; la data sobrevive.
 - Un solo daemon por máquina: es el dueño del puerto del proxy.
 - Solo Linux (usa `setcap` y grupos de proceso).
-- El dashboard (`http://devstack.localhost`) es para el humano; el agente no lo
+- El dashboard (`http://localtrees.localhost`) es para el humano; el agente no lo
   necesita.

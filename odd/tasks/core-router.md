@@ -1,5 +1,9 @@
 # devstackd — core de ruteo
 
+> Nota histórica: este documento describe la etapa `devstackd`. El producto se
+> renombró a LocalTrees en `odd/tasks/localtrees-rebrand.md`; los nombres de
+> esta página quedan como registro.
+
 Reescritura nativa de devstack: un binario Go sin runtime que rutea por hostname
 cada worktree, con CLI y MCP sobre el mismo core.
 Branch: `feat/router-core` · Delivery: `ask-on-risk` · Runner: `go test ./...`

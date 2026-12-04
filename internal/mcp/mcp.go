@@ -15,20 +15,21 @@ import (
 )
 
 // Instructions is the compact agent contract. It travels in the initialize
-// result so a client that knows nothing about devstack starts with the rules
+// result so a client that knows nothing about localtrees starts with the rules
 // instead of inferring them from tool names.
 //
 //go:embed instructions.md
 var Instructions string
 
-// Guide is the long form, served on demand by the devstack_guide tool.
+// Guide is the long form, served on demand by the localtrees_guide tool.
 //
 //go:embed guide.md
 var Guide string
 
 const (
 	defaultProtocol = "2025-06-18"
-	serverName      = "devstack"
+	serverName      = "localtrees"
+	serverTitle     = "LocalTrees"
 )
 
 // Tool is one advertised tool.
@@ -108,7 +109,7 @@ func (s *Server) handle(req request) (response, bool) {
 		resp.Result = map[string]any{
 			"protocolVersion": version,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": serverName, "version": s.Version},
+			"serverInfo":      map[string]any{"name": serverName, "title": serverTitle, "version": s.Version},
 			"instructions":    Instructions,
 		}
 

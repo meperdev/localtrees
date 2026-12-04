@@ -13,7 +13,7 @@ func decodeJSON(s string) (map[string]any, error) {
 
 // fixture is the shape `docker compose config --format json` emits for the
 // real MeperPOS postgres compose, including the explicit container_name and
-// the loopback host_ip that devstack must keep.
+// the loopback host_ip that localtrees must keep.
 const fixture = `{
   "name": "backend",
   "services": {
@@ -44,15 +44,15 @@ func decode(t *testing.T) map[string]any {
 func TestIsolateRewritesIdentityAndPort(t *testing.T) {
 	raw := decode(t)
 
-	got, selected, err := Isolate(raw, "devstack-meperpos", "postgres-db", 5434)
+	got, selected, err := Isolate(raw, "localtrees-meperpos", "postgres-db", 5434)
 	if err != nil {
 		t.Fatalf("Isolate: %v", err)
 	}
 	if selected != "postgres" {
 		t.Fatalf("selected = %q, want postgres", selected)
 	}
-	if got["name"] != "devstack-meperpos" {
-		t.Errorf("name = %v, want devstack-meperpos", got["name"])
+	if got["name"] != "localtrees-meperpos" {
+		t.Errorf("name = %v, want localtrees-meperpos", got["name"])
 	}
 
 	svc := got["services"].(map[string]any)["postgres"].(map[string]any)
@@ -72,11 +72,11 @@ func TestIsolateRewritesIdentityAndPort(t *testing.T) {
 	}
 
 	vol := got["volumes"].(map[string]any)["postgres_data"].(map[string]any)
-	if vol["name"] != "devstack-meperpos_postgres_data" {
+	if vol["name"] != "localtrees-meperpos_postgres_data" {
 		t.Errorf("volume name = %v, want it namespaced", vol["name"])
 	}
 	net := got["networks"].(map[string]any)["default"].(map[string]any)
-	if net["name"] != "devstack-meperpos_default" {
+	if net["name"] != "localtrees-meperpos_default" {
 		t.Errorf("network name = %v, want it namespaced", net["name"])
 	}
 }
@@ -91,7 +91,7 @@ func TestIsolateKeepsExternalResources(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, _, err := Isolate(raw, "devstack-p", "", 0)
+	got, _, err := Isolate(raw, "localtrees-p", "", 0)
 	if err != nil {
 		t.Fatalf("Isolate: %v", err)
 	}
@@ -110,25 +110,25 @@ func TestIsolateRejectsAmbiguousCompose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := Isolate(raw, "devstack-p", "", 0); err == nil {
+	if _, _, err := Isolate(raw, "localtrees-p", "", 0); err == nil {
 		t.Fatal("expected an error for a multi-service compose without 'container'")
 	}
 }
 
 func TestIsolateRejectsUnknownContainer(t *testing.T) {
 	raw := decode(t)
-	if _, _, err := Isolate(raw, "devstack-p", "nope", 0); err == nil {
+	if _, _, err := Isolate(raw, "localtrees-p", "nope", 0); err == nil {
 		t.Fatal("expected an error for a container that is not in the compose")
 	}
 }
 
 func TestComposeProjectName(t *testing.T) {
 	cases := map[string]string{
-		"meperpos":       "devstack-meperpos",
-		"MeperPOS":       "devstack-meperpos",
-		"meperpos-loans": "devstack-meperpos-loans",
-		"weird id":       "devstack-weird-id",
-		"":               "devstack-project",
+		"meperpos":       "localtrees-meperpos",
+		"MeperPOS":       "localtrees-meperpos",
+		"meperpos-loans": "localtrees-meperpos-loans",
+		"weird id":       "localtrees-weird-id",
+		"":               "localtrees-project",
 	}
 	for in, want := range cases {
 		if got := ComposeProjectName(in); got != want {

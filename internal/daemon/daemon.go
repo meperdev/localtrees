@@ -17,13 +17,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"devstack/internal/config"
-	"devstack/internal/docker"
-	"devstack/internal/ports"
-	"devstack/internal/router"
-	"devstack/internal/supervisor"
-	"devstack/internal/ui"
-	"devstack/internal/worktree"
+	"localtrees/internal/config"
+	"localtrees/internal/docker"
+	"localtrees/internal/ports"
+	"localtrees/internal/router"
+	"localtrees/internal/supervisor"
+	"localtrees/internal/ui"
+	"localtrees/internal/worktree"
 )
 
 // ServiceView is one service as a client sees it.
@@ -88,7 +88,7 @@ func emptyTable() *router.Table {
 
 // DashboardHost is the hostname that serves the control panel instead of a
 // proxied backend.
-const DashboardHost = "devstack.localhost"
+const DashboardHost = "localtrees.localhost"
 
 // Handler is the proxy. Unknown hosts get the router's 404.
 //

@@ -1,4 +1,4 @@
-// Package ui serves the devstack dashboard: one embedded HTML file, no CDN,
+// Package ui serves the localtrees dashboard: one embedded HTML file, no CDN,
 // no build step, no fonts to fetch. It is the visual surface that does not
 // depend on any desktop environment.
 package ui

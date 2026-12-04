@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"devstack/internal/daemon"
+	"localtrees/internal/daemon"
 )
 
 // cmdUI opens the dashboard, the visual surface that does not depend on any
@@ -30,7 +30,7 @@ func cmdUI(args []string) error {
 	fmt.Println(u)
 
 	if err := tryOpen(u); err != nil {
-		fmt.Fprintf(os.Stderr, "devstack: abrí %s a mano (%v)\n", u, err)
+		fmt.Fprintf(os.Stderr, "localtrees: abrí %s a mano (%v)\n", u, err)
 	}
 	return nil
 }
@@ -58,7 +58,7 @@ func cmdSwitch(args []string) error {
 
 	lines, urls := switchChoices(instances)
 	if len(lines) == 0 {
-		return errors.New("no hay worktrees con URL: corré `devstack up` en alguno")
+		return errors.New("no hay worktrees con URL: corré `localtrees up` en alguno")
 	}
 	if *list {
 		for _, l := range lines {
@@ -76,7 +76,7 @@ func cmdSwitch(args []string) error {
 
 	if !*printOnly {
 		if err := tryOpen(u); err != nil {
-			fmt.Fprintf(os.Stderr, "devstack: abrí la URL a mano (%v)\n", err)
+			fmt.Fprintf(os.Stderr, "localtrees: abrí la URL a mano (%v)\n", err)
 		}
 	}
 	return nil
@@ -129,7 +129,7 @@ func pickChoice(lines []string) (int, error) {
 	}
 
 	if !stdinIsTTY() {
-		return -1, errors.New("no hay fzf ni terminal interactiva: usá `devstack switch --list`")
+		return -1, errors.New("no hay fzf ni terminal interactiva: usá `localtrees switch --list`")
 	}
 
 	fmt.Fprintln(os.Stderr, "Worktrees con URL:")

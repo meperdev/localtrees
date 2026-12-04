@@ -1,5 +1,5 @@
-// Package docker wraps the docker CLI the way devstack needs it: one isolated
-// compose project per devstack project, so two stacks never share a container
+// Package docker wraps the docker CLI the way localtrees needs it: one isolated
+// compose project per localtrees project, so two stacks never share a container
 // name, a network or a volume by accident.
 package docker
 
@@ -88,7 +88,7 @@ func (c *Client) Config(dir, file string) (map[string]any, error) {
 // stacks: its own project name, no fixed container_name, the declared port on
 // the selected service, and namespaced volumes and networks.
 //
-// It returns the compose service key that matches the devstack service.
+// It returns the compose service key that matches the localtrees service.
 func Isolate(raw map[string]any, projectName, containerName string, port int) (map[string]any, string, error) {
 	services, ok := raw["services"].(map[string]any)
 	if !ok || len(services) == 0 {
@@ -141,7 +141,7 @@ func Isolate(raw map[string]any, projectName, containerName string, port int) (m
 	return raw, selected, nil
 }
 
-// namespace prefixes the compose-managed volume/network names so two devstack
+// namespace prefixes the compose-managed volume/network names so two localtrees
 // projects never share storage. External resources keep their own name.
 func namespace(raw map[string]any, key, projectName string) {
 	block, ok := raw[key].(map[string]any)
@@ -160,7 +160,7 @@ func namespace(raw map[string]any, key, projectName string) {
 	}
 }
 
-// ComposeProjectName is the compose project for a devstack project id.
+// ComposeProjectName is the compose project for a localtrees project id.
 func ComposeProjectName(id string) string {
 	clean := strings.Map(func(r rune) rune {
 		switch {
@@ -175,7 +175,7 @@ func ComposeProjectName(id string) string {
 	if clean == "" {
 		clean = "project"
 	}
-	return "devstack-" + clean
+	return "localtrees-" + clean
 }
 
 // Up starts the isolated compose project.

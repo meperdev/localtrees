@@ -14,8 +14,8 @@ import (
 	"strconv"
 	"time"
 
-	"devstack/internal/daemon"
-	"devstack/internal/router"
+	"localtrees/internal/daemon"
+	"localtrees/internal/router"
 )
 
 // Client talks to one daemon socket.

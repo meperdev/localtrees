@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,10 +35,15 @@ func TestDashboardServesEmbeddedHTML(t *testing.T) {
 		t.Logf("cache-control = %q", cc)
 	}
 
-	body := make([]byte, 4096)
-	n, _ := res.Body.Read(body)
-	if !strings.Contains(string(body[:n]), "devstack") {
-		t.Error("the served page does not look like the dashboard")
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	page := string(body)
+	for _, want := range []string{"LocalTrees", "localtrees.localhost", `class="mark"`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the served page is missing %q", want)
+		}
 	}
 }
 

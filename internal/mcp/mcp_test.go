@@ -59,8 +59,11 @@ func TestServeHandshakeToolsAndErrors(t *testing.T) {
 		t.Errorf("protocolVersion = %v, want 2025-06-18", init["protocolVersion"])
 	}
 	info, _ := init["serverInfo"].(map[string]any)
-	if info["name"] != "devstack" {
-		t.Errorf("serverInfo.name = %v, want devstack", info["name"])
+	if info["name"] != "localtrees" {
+		t.Errorf("serverInfo.name = %v, want localtrees", info["name"])
+	}
+	if info["title"] != "LocalTrees" {
+		t.Errorf("serverInfo.title = %v, want LocalTrees", info["title"])
 	}
 
 	list, _ := got[1]["result"].(map[string]any)
@@ -141,7 +144,7 @@ func TestInitializeCarriesInstructions(t *testing.T) {
 	if len(text) < 200 {
 		t.Fatalf("instructions missing or too short: %q", text)
 	}
-	for _, want := range []string{"devstack_url", "devstack_logs", "NUNCA"} {
+	for _, want := range []string{"localtrees_url", "localtrees_logs", "NUNCA"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("instructions do not mention %q", want)
 		}

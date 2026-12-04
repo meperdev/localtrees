@@ -1,6 +1,6 @@
 // Package supervisor runs one dev-server process per service and keeps it in
 // its own process group, so stopping a worktree never touches a process
-// devstack did not start.
+// localtrees did not start.
 package supervisor
 
 import (
@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"devstack/internal/ports"
+	"localtrees/internal/ports"
 )
 
 // Spec is one process to run.
@@ -52,7 +52,7 @@ type proc struct {
 	exited bool
 }
 
-// Manager owns every process devstack started in this daemon.
+// Manager owns every process localtrees started in this daemon.
 type Manager struct {
 	mu     sync.Mutex
 	procs  map[string]*proc
@@ -98,7 +98,7 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	c.Stdin = nil
 	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	fmt.Fprintf(f, "\n=== devstack %s %s (port %d) ===\n", time.Now().Format(time.RFC3339), s.Key, port)
+	fmt.Fprintf(f, "\n=== localtrees %s %s (port %d) ===\n", time.Now().Format(time.RFC3339), s.Key, port)
 
 	if err := c.Start(); err != nil {
 		f.Close()

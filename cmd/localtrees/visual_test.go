@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"devstack/internal/daemon"
+	"localtrees/internal/daemon"
 )
 
 func inst(project, worktree, url string, states ...string) daemon.Instance {

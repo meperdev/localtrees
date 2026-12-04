@@ -39,7 +39,7 @@ func cmdTask(args []string) error {
 		taskID = fs.Arg(0)
 	}
 	if taskID == "" {
-		return errors.New("task: falta el id (mirá `devstack tasks`)")
+		return errors.New("task: falta el id (mirá `localtrees tasks`)")
 	}
 
 	cl, err := ensureDaemon(&c)

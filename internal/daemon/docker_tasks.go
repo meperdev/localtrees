@@ -10,9 +10,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"devstack/internal/config"
-	"devstack/internal/docker"
-	"devstack/internal/worktree"
+	"localtrees/internal/config"
+	"localtrees/internal/docker"
+	"localtrees/internal/worktree"
 )
 
 // TaskView is one declared task as a client sees it.
@@ -23,7 +23,7 @@ type TaskView struct {
 	Needs []string `json:"needs,omitempty"`
 }
 
-// composeProject is the isolated docker project name for a devstack project.
+// composeProject is the isolated docker project name for a localtrees project.
 func composeProject(id string) string { return docker.ComposeProjectName(id) }
 
 // composeSource resolves the compose path against the project root, not the

@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"devstack/internal/router"
+	"localtrees/internal/router"
 )
 
 // ErrNotRepo is returned when path is not inside a git work tree.
