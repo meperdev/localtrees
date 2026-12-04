@@ -89,6 +89,20 @@ func (a *Allocator) Lease(key string) (int, bool) {
 	return p, ok
 }
 
+// Adopt records a port as live for an adopted process. It skips the portFree
+// check on purpose: the adopted process is already the one holding the port, so
+// probing would either succeed and tell us nothing or race with the child.
+func (a *Allocator) Adopt(key string, port int) {
+	if port <= 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.leases[key] = port
+	a.used[port] = key
+	a.save()
+}
+
 func (a *Allocator) save() {
 	raw, err := json.MarshalIndent(a.leases, "", "  ")
 	if err != nil {

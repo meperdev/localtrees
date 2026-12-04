@@ -46,33 +46,41 @@ type Status struct {
 
 type proc struct {
 	spec   Spec
-	cmd    *exec.Cmd
+	pid    int // also the process group id (Setpgid)
 	port   int
 	log    string
 	start  time.Time
+	token  string // /proc start-time token, "" when unavailable
 	exited bool
 }
 
-// Manager owns every process localtrees started in this daemon.
+// Manager owns every process localtrees started in this daemon, including the
+// ones adopted from a previous daemon.
 type Manager struct {
-	mu     sync.Mutex
-	procs  map[string]*proc
-	keyMu  map[string]*sync.Mutex // one mutex per key, guarded by mu
-	alloc  *ports.Allocator
-	logDir string
+	mu        sync.Mutex
+	procs     map[string]*proc
+	keyMu     map[string]*sync.Mutex // one mutex per key, guarded by mu
+	persistMu sync.Mutex             // serializes procs.json writes
+	alloc     *ports.Allocator
+	logDir    string
+	statePath string
 }
 
-// New builds a manager. logDir is where per-service logs are appended.
-func New(alloc *ports.Allocator, logDir string) *Manager {
+// New builds a manager. logDir is where per-service logs are appended and
+// statePath is the procs.json this manager adopts and persists.
+func New(alloc *ports.Allocator, logDir, statePath string) *Manager {
 	_ = os.MkdirAll(logDir, 0o700)
 	// MkdirAll honours the umask and leaves an old directory untouched.
 	_ = os.Chmod(logDir, 0o700)
-	return &Manager{
-		procs:  map[string]*proc{},
-		keyMu:  map[string]*sync.Mutex{},
-		alloc:  alloc,
-		logDir: logDir,
+	m := &Manager{
+		procs:     map[string]*proc{},
+		keyMu:     map[string]*sync.Mutex{},
+		alloc:     alloc,
+		logDir:    logDir,
+		statePath: statePath,
 	}
+	m.adopt()
+	return m
 }
 
 // lockKey serializes Up and Down for one key and returns the unlock func. The
@@ -140,25 +148,20 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	}
 	f.Close() // the child holds its own copy
 
-	p := &proc{spec: s, cmd: c, port: port, log: logPath, start: time.Now()}
+	p := &proc{spec: s, pid: c.Process.Pid, port: port, log: logPath, start: time.Now()}
+	if token, ok := procStartTime(p.pid); ok {
+		p.token = token
+	}
 
 	m.mu.Lock()
 	m.procs[s.Key] = p
 	sn := p.snap()
 	m.mu.Unlock()
+	m.persist()
 
 	go func() {
 		_ = c.Wait()
-		m.mu.Lock()
-		p.exited = true
-		current := m.procs[s.Key] == p
-		m.mu.Unlock()
-		// Free the live lease only if this proc is still the registered one. A
-		// Down then Up can install a newer proc for the same key whose lease
-		// must stay taken; releasing by key alone would free the new lease.
-		if current {
-			m.alloc.Release(s.Key)
-		}
+		m.markExited(p, s.Key)
 	}()
 
 	return sn.status(), nil
@@ -174,12 +177,23 @@ func (m *Manager) Down(key string) error {
 	m.mu.Lock()
 	p, ok := m.procs[key]
 	pid := 0
-	if ok && p.cmd.Process != nil {
-		pid = p.cmd.Process.Pid
+	if ok {
+		pid = p.pid
 	}
 	m.mu.Unlock()
 	if !ok || pid == 0 {
 		return nil
+	}
+
+	// Never signal a pid that was recycled into an unrelated live process. When
+	// the leader itself is gone the token cannot be read, but the group may
+	// still hold survivors that Down must kill, so only a readable mismatch
+	// aborts. groupAlive below covers the recycled-into-another-group case.
+	if p.token != "" {
+		if token, tokOK := procStartTime(pid); tokOK && token != p.token {
+			m.markExited(p, key)
+			return nil
+		}
 	}
 
 	pgid := pid // Setpgid makes the leader the group leader: pid == pgid.
@@ -212,6 +226,7 @@ func (m *Manager) markExited(p *proc, key string) {
 	if current {
 		m.alloc.Release(key)
 	}
+	m.persist()
 }
 
 func waitGroupDead(pgid int, d time.Duration) {
@@ -232,19 +247,44 @@ func groupAlive(pgid int) bool {
 	return err == nil || err == syscall.EPERM
 }
 
-// DownAll stops every process of a project/worktree pair.
+// DownAll stops every process of a project/worktree pair. Keys are stopped in
+// parallel so one SIGTERM-ignoring child does not delay the rest.
 func (m *Manager) DownAll(prefix string) error {
+	return m.downMatching(func(k string) bool { return strings.HasPrefix(k, prefix) })
+}
+
+// DownEverything stops every process this manager owns, in parallel. It is what
+// `localtrees down --all` calls: the one explicit way to kill adopted children.
+func (m *Manager) DownEverything() error {
+	return m.downMatching(func(string) bool { return true })
+}
+
+// downMatching collects the matching keys and stops each under its own key
+// lock, concurrently. It returns the first error in key order.
+func (m *Manager) downMatching(match func(string) bool) error {
 	m.mu.Lock()
 	keys := make([]string, 0, len(m.procs))
 	for k := range m.procs {
-		if strings.HasPrefix(k, prefix) {
+		if match(k) {
 			keys = append(keys, k)
 		}
 	}
 	m.mu.Unlock()
+	sort.Strings(keys)
 
-	for _, k := range keys {
-		if err := m.Down(k); err != nil {
+	errs := make([]error, len(keys))
+	var wg sync.WaitGroup
+	for i, k := range keys {
+		i, k := i, k
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = m.Down(k)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
 			return err
 		}
 	}
@@ -301,11 +341,7 @@ type snap struct {
 }
 
 func (p *proc) snap() snap {
-	s := snap{spec: p.spec, port: p.port, log: p.log, start: p.start, exited: p.exited}
-	if p.cmd.Process != nil {
-		s.pid = p.cmd.Process.Pid
-	}
-	return s
+	return snap{spec: p.spec, port: p.port, pid: p.pid, log: p.log, start: p.start, exited: p.exited}
 }
 
 func (s snap) status() Status {

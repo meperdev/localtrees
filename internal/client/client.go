@@ -87,6 +87,16 @@ func (c *Client) Down(path string) (string, error) {
 	return out.Notice, err
 }
 
+// DownAll stops every managed process across every project and returns how many
+// were running. It is the only command that kills adopted children.
+func (c *Client) DownAll() (int, error) {
+	var out struct {
+		Stopped int `json:"stopped"`
+	}
+	err := c.post(context.Background(), "/api/down-all", map[string]any{}, &out)
+	return out.Stopped, err
+}
+
 // Routes returns the live route table.
 func (c *Client) Routes() ([]router.Route, error) {
 	var out []router.Route

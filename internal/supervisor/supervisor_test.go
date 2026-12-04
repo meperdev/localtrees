@@ -21,7 +21,7 @@ func newManager(t *testing.T) (*Manager, *ports.Allocator, string) {
 	t.Helper()
 	dir := t.TempDir()
 	alloc := ports.New(dir)
-	return New(alloc, filepath.Join(dir, "logs")), alloc, dir
+	return New(alloc, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json")), alloc, dir
 }
 
 func TestUpIsIdempotentAndSubstitutesPort(t *testing.T) {
@@ -403,7 +403,7 @@ func TestLogsArePrivate(t *testing.T) {
 		t.Fatalf("chmod seed log: %v", err)
 	}
 
-	m := New(ports.New(dir), logDir)
+	m := New(ports.New(dir), logDir, filepath.Join(dir, "procs.json"))
 	spec := Spec{
 		Key:     key,
 		Project: "p",

@@ -93,7 +93,7 @@ func usage() {
 	fmt.Print(`localtrees — ruteo local por hostname para worktrees en paralelo
 
   localtrees up       [--path DIR] [--service id]...   levanta el stack del worktree
-  localtrees down     [--path DIR]                     lo baja
+  localtrees down     [--path DIR] [--all]             lo baja (--all: todos los worktrees)
   localtrees status   [--path DIR] [--json]            estado por servicio
   localtrees resolve  [--path DIR] [--json]            proyecto + worktree + URLs
   localtrees url      [--path DIR] [--service id]      la URL de esta sesión
@@ -355,12 +355,21 @@ func cmdDown(args []string) error {
 	fs := flag.NewFlagSet("down", flag.ExitOnError)
 	var c common
 	addCommon(fs, &c)
+	all := fs.Bool("all", false, "bajar todos los procesos administrados, de todos los worktrees")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cl, err := ensureDaemon(&c)
 	if err != nil {
 		return err
+	}
+	if *all {
+		n, err := cl.DownAll()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("localtrees: bajados %d procesos\n", n)
+		return nil
 	}
 	path, err := c.targetPath()
 	if err != nil {

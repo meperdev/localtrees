@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -189,5 +190,59 @@ func TestConcurrentRebuildAndUpDownIsRaceFree(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent operation failed: %v", err)
+	}
+}
+
+// POST /api/down-all must stop every project's processes, not only one.
+func TestAPIDownAllStopsEverything(t *testing.T) {
+	projA := t.TempDir()
+	projB := t.TempDir()
+	cfg := t.TempDir()
+	runtime := t.TempDir()
+	for _, p := range []struct{ file, name, dir string }{
+		{"a.json", "A", projA},
+		{"b.json", "B", projB},
+	} {
+		body := `{"name":"` + p.name + `","dir":"` + p.dir + `","services":[{"id":"web","cmd":"sleep 30"}]}`
+		if err := os.WriteFile(filepath.Join(cfg, p.file), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d := New(cfg, 80, runtime)
+	t.Cleanup(func() { _ = d.DownAll() })
+
+	if _, err := d.Up(projA, nil); err != nil {
+		t.Fatalf("Up A: %v", err)
+	}
+	if _, err := d.Up(projB, nil); err != nil {
+		t.Fatalf("Up B: %v", err)
+	}
+
+	srv := httptest.NewServer(d.API())
+	defer srv.Close()
+
+	res, err := srv.Client().Post(srv.URL+"/api/down-all", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST down-all: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	var out struct {
+		Stopped int `json:"stopped"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Stopped != 2 {
+		t.Errorf("stopped = %d, want 2", out.Stopped)
+	}
+
+	for _, st := range d.mgr.List() {
+		if st.State != "exited" {
+			t.Errorf("%s = %s after down-all, want exited", st.Key, st.State)
+		}
 	}
 }

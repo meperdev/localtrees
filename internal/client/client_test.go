@@ -173,3 +173,39 @@ func TestTaskDoneIsNotAnError(t *testing.T) {
 		t.Errorf("exit = %d, want 3", res.Exit)
 	}
 }
+
+// DownAll must call POST /api/down-all and surface the stopped count.
+func TestDownAllCallsTheEndpoint(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sock := filepath.Join(dir, "s.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan string, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/down-all", func(w http.ResponseWriter, r *http.Request) {
+		got <- r.Method + " " + r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"stopped":2}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	n, err := New(sock).DownAll()
+	if err != nil {
+		t.Fatalf("DownAll: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("stopped = %d, want 2", n)
+	}
+	if called := <-got; called != "POST /api/down-all" {
+		t.Errorf("called %q, want POST /api/down-all", called)
+	}
+}

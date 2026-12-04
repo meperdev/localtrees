@@ -83,7 +83,7 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 		cfgDir:      cfgDir,
 		proxyPort:   proxyPort,
 		runtimeDir:  runtimeDir,
-		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs")),
+		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs"), filepath.Join(runtimeDir, "procs.json")),
 		docker:      docker.Detect(),
 		dockerCache: map[string]dockerProbe{},
 		instMu:      map[string]*sync.Mutex{},
@@ -339,6 +339,16 @@ func (d *Daemon) Down(path string) (string, error) {
 		}
 	}
 	return notice, d.rebuild()
+}
+
+// DownAll stops every managed process across every project and worktree, then
+// rebuilds the routes. Daemon shutdown leaves children running so the next
+// daemon adopts them; this is the one explicit full stop.
+func (d *Daemon) DownAll() error {
+	if err := d.mgr.DownEverything(); err != nil {
+		return err
+	}
+	return d.rebuild()
 }
 
 // Logs returns the last lines of one service log.
@@ -725,6 +735,20 @@ func (d *Daemon) API() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "notice": notice})
+	})
+
+	mux.HandleFunc("POST /api/down-all", func(w http.ResponseWriter, r *http.Request) {
+		stopped := 0
+		for _, st := range d.mgr.List() {
+			if st.State != "exited" {
+				stopped++
+			}
+		}
+		if err := d.DownAll(); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped})
 	})
 
 	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
