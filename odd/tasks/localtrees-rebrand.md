@@ -44,12 +44,12 @@ Quote: "lo podemos re nombrar algo como \"LocalTrees\"".
 
 | ID | Specs | Ruta | Estado | Evidencia |
 |----|-------|------|--------|-----------|
-| T1 | S5 | inline | pending | renombre de módulo, `cmd/`, binario y tests |
-| T2 | S3 | inline | pending | config/runtime/env + fallback legacy con test RED→GREEN |
-| T3 | S4 | inline | pending | serverInfo, tools, instructions, guide, mcp-config |
-| T4 | S2 | inline | pending | `docs/localtrees.svg`, dashboard y favicon |
-| T5 | S1 | inline | pending | README nuevo + nota histórica en `core-router.md` |
-| T6 | S1-S5 | verifier | pending | verificación independiente + `make check` |
+| T1 | S5 | inline | done | `d51a2f6` · módulo, `cmd/localtrees`, `bin/localtrees`, tests |
+| T2 | S3 | inline | done | `d51a2f6` · config/runtime/env + fallback legacy (RED→GREEN) |
+| T3 | S4 | inline | done | `d51a2f6` · serverInfo, 9 tools, instructions, guide, mcp-config |
+| T4 | S2 | inline | done | `d51a2f6` · `docs/localtrees.svg`, dashboard y favicon |
+| T5 | S1 | inline | done | `d51a2f6` · README nuevo + nota histórica en `core-router.md` |
+| T6 | S1-S5 | verifier | done | all MET, 0 blockers; probes durables en `2b55e0e` |
 
 ## Log
 
@@ -74,3 +74,42 @@ migración manual.
 
 **D5 — Alcance.** No se renombra el CLI bash `devstack` ni se toca la config
 que usa. No se agregan features nuevas (systemd, pidfiles, health wait).
+
+**D6 — Header interno.** `X-Devstack-Host` se mantiene: es un contrato hacia
+backends, no identidad de usuario. Renombrarlo es expansión de alcance y puede
+romper consumidores que ya lo leen.
+
+**D7 — Review nativa.** Lineage `review-afb5405f90c1b27d` con tres lenses
+(risk, readability, reliability): aprobada y acknowledgeada, authority burned.
+Los findings quedaron advisory y no bloqueantes. `R3-favicon-csp` es falso
+positivo: `internal/ui/ui.go` ya declara `img-src data:`.
+
+**D8 — Probes durables.** Los probes del verificador se agregaron en `2b55e0e`:
+exact 9 tools, headings del contrato y CSP/favicon.
+
+**D9 — Entrega.** Commits locales en `feat/localtrees-rebrand`; sin push ni PR
+(decisión del usuario). Assessment: `d51a2f6` high/reviewed; `2b55e0e`
+medium/under_budget.
+
+## Verificación
+
+**V1 — Verificación independiente (2026-12-04).**
+
+- `make check` → exit 0, vet + 11 paquetes `ok`.
+- `make build` → `bin/localtrees`.
+- `./bin/localtrees version` → `localtrees 0.2.0-dev`.
+- MCP handshake → `name=localtrees`, `title=LocalTrees`, exactamente 9 tools
+  `localtrees_*`, instructions `# LocalTrees — contrato para el agente`.
+- `go test -run TestConfigDir -count=1` → 4/4 PASS; con el binario real:
+  solo-devstack→devstack, ambos→localtrees, solo-localtrees→localtrees,
+  ninguno→localtrees; `LOCALTREES_CONFIG` y `DEVDATA_CONFIG` respetados.
+- Dashboard en `:7099` con `Host: localtrees.localhost` → 200, CSP con
+  `img-src data:`, título/marca/favicon presentes.
+- Baseline `c769fcc` → `serverInfo.name=devstack` y 9 tools `devstack_*`:
+  confirma que el rebrand solo renombró, no cambió la superficie.
+- `git status` antes==después (solo `.atl/` preexistente); el daemon viejo en
+  `:80` quedó intacto.
+
+**Veredictos:** S1-S5 MET. Blockers: ninguno. Advisories: `X-Devstack-Host`
+(D6) y `R3-favicon-csp` (falso positivo). Los probes durables del verificador
+quedaron en `2b55e0e`.
