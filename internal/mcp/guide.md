@@ -23,9 +23,9 @@ devstack no lo mata.
 
 ### Levantar y dar la URL
 ```
-devstack_resolve  -> { project: "meperpos", worktree: "", services: [...] }
-devstack_up       -> { ..., services: [{id:"api", state:"starting", port:3004, url:"http://api.meperpos.localhost"}] }
-devstack_url      -> "http://meperpos.localhost"
+devstack_resolve -> {"project":"meperpos","services":[{"id":"api","state":"down"}],"tasks":["seed","migrate"]}
+devstack_up      -> {"project":"meperpos","url":"http://meperpos.localhost","services":[{"id":"api","state":"starting","url":"http://api.meperpos.localhost"}]}
+devstack_url     -> "http://meperpos.localhost"
 ```
 
 `devstack_up` devuelve antes de que los procesos terminen de compilar. Si el
@@ -34,7 +34,7 @@ llamar `up`.
 
 ### Diagnosticar
 ```
-devstack_status                     -> api: start | exited | down
+devstack_status -> {"project":"meperpos","services":[{"id":"api","state":"exited"}]}
 devstack_logs {service: "api"}      -> últimas 80 líneas
 ```
 `exited` + log con `not found` = dependencia faltante. Es un problema del
@@ -42,7 +42,7 @@ proyecto, no de devstack: decilo con el error exacto.
 
 ### Ver todo lo que corre en la máquina
 ```
-devstack_routes -> [{host, target, project, service, worktree}]
+devstack_routes -> [{"host":"api.meperpos.localhost","project":"meperpos","service":"api"}]
 ```
 Sirve para responder "¿qué tengo levantado?" entre proyectos, no solo el actual.
 

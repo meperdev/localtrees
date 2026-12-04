@@ -601,13 +601,19 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 		}
 
 		switch name {
-		case "devstack_resolve", "devstack_status":
+		case "devstack_resolve":
 			inst, err := cl.Resolve(path)
 			if err != nil {
 				return "", err
 			}
-			raw, _ := json.MarshalIndent(inst, "", "  ")
-			return string(raw), nil
+			return encodeCompact(instanceView(inst, true))
+
+		case "devstack_status":
+			inst, err := cl.Resolve(path)
+			if err != nil {
+				return "", err
+			}
+			return encodeCompact(instanceView(inst, false))
 
 		case "devstack_url":
 			inst, err := cl.Resolve(path)
@@ -635,8 +641,7 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			raw, _ := json.MarshalIndent(inst, "", "  ")
-			return string(raw), nil
+			return encodeCompact(instanceView(inst, true))
 
 		case "devstack_down":
 			notice, err := cl.Down(path)
@@ -670,8 +675,7 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			raw, _ := json.MarshalIndent(routes, "", "  ")
-			return string(raw), nil
+			return encodeCompact(routesView(routes))
 		}
 		return "", fmt.Errorf("tool desconocida: %s", name)
 	}
@@ -680,7 +684,7 @@ func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 func mcpTools() []mcp.Tool {
 	pathProp := map[string]any{
 		"type":        "string",
-		"description": "Directorio dentro del worktree. Default: el cwd de esta sesión, que ya es el worktree correcto.",
+		"description": "Directorio del worktree (default: cwd de la sesión).",
 	}
 	schema := func(props map[string]any) map[string]any {
 		all := map[string]any{"path": pathProp}
@@ -693,50 +697,50 @@ func mcpTools() []mcp.Tool {
 	return []mcp.Tool{
 		{
 			Name:        "devstack_guide",
-			Description: "Guía operativa completa: modelo de hostnames, secuencias por intención, formato de config, errores frecuentes y límites. Llamala cuando no sepas qué tool usar o cómo diagnosticar; no requiere el daemon.",
+			Description: "Guía completa: secuencias, config, errores y límites. No requiere el daemon.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
 			Name:        "devstack_resolve",
-			Description: "Resuelve el proyecto y worktree de un directorio y devuelve sus servicios con URLs públicas. Usalo antes de correr cualquier dev server para saber dónde estás parado.",
+			Description: "Proyecto, worktree, servicios y tareas del directorio actual. Usalo antes de arrancar cualquier dev server.",
 			InputSchema: schema(nil),
 		},
 		{
 			Name:        "devstack_url",
-			Description: "La URL pública del worktree actual (o de un servicio puntual). Es la URL que hay que abrir o pasarle al usuario: nunca un puerto.",
-			InputSchema: schema(map[string]any{"service": map[string]any{"type": "string", "description": "id del servicio; omitilo para la URL principal"}}),
+			Description: "La URL pública del worktree actual. Es lo que se le pasa al usuario: nunca un puerto.",
+			InputSchema: schema(map[string]any{"service": map[string]any{"type": "string", "description": "id (default: el principal)"}}),
 		},
 		{
 			Name:        "devstack_up",
-			Description: "Levanta los servicios del worktree actual con puertos asignados por el core y publica sus hostnames. Idempotente.",
-			InputSchema: schema(map[string]any{"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids a levantar; omitilo para todos"}}),
+			Description: "Levanta el stack del worktree actual y publica sus hostnames. Idempotente.",
+			InputSchema: schema(map[string]any{"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids (default: todos)"}}),
 		},
 		{
 			Name:        "devstack_down",
-			Description: "Baja todos los servicios del worktree actual. Nunca toca procesos que devstack no arrancó.",
+			Description: "Baja el stack del worktree actual. Nunca toca procesos ajenos.",
 			InputSchema: schema(nil),
 		},
 		{
 			Name:        "devstack_status",
-			Description: "Estado por servicio del worktree actual: up, starting, down, external, con puerto y URL.",
+			Description: "Estado por servicio, sin tareas: up, starting, exited, down, external.",
 			InputSchema: schema(nil),
 		},
 		{
 			Name:        "devstack_logs",
-			Description: "Últimas líneas del log de un servicio, para diagnosticar por qué no arrancó.",
+			Description: "Últimas líneas del log de un servicio. Es el paso siguiente a un exited.",
 			InputSchema: schema(map[string]any{
 				"service": map[string]any{"type": "string", "description": "id del servicio"},
-				"lines":   map[string]any{"type": "integer", "description": "cantidad de líneas (default 80)"},
+				"lines":   map[string]any{"type": "integer", "description": "líneas (default 80)"},
 			}),
 		},
 		{
 			Name:        "devstack_task",
-			Description: "Corre una tarea declarada del proyecto (seed, migrate, studio) en el worktree actual, levantando sus dependencias primero. Devuelve la salida y el código de salida. devstack_resolve lista las tareas disponibles.",
+			Description: "Corre una tarea declarada (seed, migrate) levantando sus dependencias. Devuelve salida y código de salida.",
 			InputSchema: schema(map[string]any{"id": map[string]any{"type": "string", "description": "id de la tarea"}}),
 		},
 		{
 			Name:        "devstack_routes",
-			Description: "Tabla de rutas viva: qué hostname responde hoy y a qué target. Sirve para ver los worktrees activos de todos los proyectos.",
+			Description: "Qué hostnames responden hoy, de todos los proyectos y worktrees.",
 			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 	}

@@ -1,0 +1,78 @@
+package main
+
+import (
+	"encoding/json"
+
+	"devstack/internal/daemon"
+	"devstack/internal/router"
+)
+
+// The MCP pays for every byte on every call, so agents get a projection of the
+// daemon state, not the daemon's own structs. Only fields that change a
+// decision survive: an agent never needs the repo path twice, the service
+// label, the backend target, or the port it is forbidden to mention.
+type mcpInstance struct {
+	Project  string       `json:"project"`
+	Worktree string       `json:"worktree,omitempty"`
+	URL      string       `json:"url,omitempty"`
+	Services []mcpService `json:"services"`
+	Tasks    []string     `json:"tasks,omitempty"`
+}
+
+type mcpService struct {
+	ID    string `json:"id"`
+	State string `json:"state"`
+	URL   string `json:"url,omitempty"`
+}
+
+type mcpRoute struct {
+	Host     string `json:"host"`
+	Project  string `json:"project"`
+	Service  string `json:"service"`
+	Worktree string `json:"worktree,omitempty"`
+}
+
+// instanceView projects an instance. Tasks are ids only: the agent does not
+// schedule needs, devstack does, and three task objects cost four times as
+// much as three strings.
+func instanceView(inst daemon.Instance, withTasks bool) mcpInstance {
+	out := mcpInstance{
+		Project:  inst.Project,
+		Worktree: inst.Worktree,
+		URL:      inst.URL,
+	}
+	for _, s := range inst.Services {
+		out.Services = append(out.Services, mcpService{ID: s.ID, State: s.State, URL: s.URL})
+	}
+	if withTasks {
+		for _, t := range inst.Tasks {
+			out.Tasks = append(out.Tasks, t.ID)
+		}
+	}
+	return out
+}
+
+// routesView drops the backend target: it is the internal address the agent
+// must never use.
+func routesView(routes []router.Route) []mcpRoute {
+	out := make([]mcpRoute, 0, len(routes))
+	for _, r := range routes {
+		out = append(out, mcpRoute{
+			Host:     r.Host,
+			Project:  r.Project,
+			Service:  r.Service,
+			Worktree: r.Worktree,
+		})
+	}
+	return out
+}
+
+// encodeCompact is the only JSON the MCP should emit. Indentation is pure cost
+// when the reader is a model.
+func encodeCompact(v any) (string, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
