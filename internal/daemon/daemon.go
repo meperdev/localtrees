@@ -322,7 +322,7 @@ func (d *Daemon) instance(p config.Project, wt worktree.Info, states map[string]
 	}
 
 	for _, s := range p.Services {
-		sv := ServiceView{ID: s.ID, Label: s.Label, Managed: s.Cmd != "", Open: s.Open}
+		sv := ServiceView{ID: s.ID, Label: s.Label, Managed: s.Cmd != "" || s.Compose != "", Open: s.Open}
 
 		switch {
 		case s.Cmd != "":

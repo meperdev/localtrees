@@ -556,23 +556,26 @@ func cmdMCP(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cl, err := ensureDaemon(&c)
-	if err != nil {
-		return err
-	}
-
 	srv := &mcp.Server{
 		In:      os.Stdin,
 		Out:     os.Stdout,
 		Version: version,
 		Tools:   mcpTools(),
-		Call:    mcpHandler(cl),
+		Call:    mcpHandler(&c),
 	}
 	return srv.Serve()
 }
 
-func mcpHandler(cl *client.Client) func(string, json.RawMessage) (string, error) {
+// mcpHandler resolves the daemon on every call, not once at startup: if the
+// daemon died or was restarted, the next tool call brings it back instead of
+// leaving the MCP connection broken for the rest of the session.
+func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
 	return func(name string, raw json.RawMessage) (string, error) {
+		cl, err := ensureDaemon(c)
+		if err != nil {
+			return "", err
+		}
+
 		var a struct {
 			Path     string   `json:"path"`
 			Service  string   `json:"service"`
