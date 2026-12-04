@@ -61,6 +61,12 @@ type Daemon struct {
 	mu          sync.Mutex
 	dockerCache map[string]dockerProbe
 	table       atomic.Pointer[router.Table]
+
+	// instMuMu guards instMu. Use a separate mutex: d.mu guards dockerCache
+	// and must not couple docker probes to Up/Down serialization.
+	instMuMu  sync.Mutex
+	instMu    map[string]*sync.Mutex // one mutex per project+worktree
+	rebuildMu sync.Mutex             // serializes rebuild; no generation counter
 }
 
 // New builds a daemon. runtimeDir holds logs, port leases and generated
@@ -73,9 +79,26 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs")),
 		docker:      docker.Detect(),
 		dockerCache: map[string]dockerProbe{},
+		instMu:      map[string]*sync.Mutex{},
 	}
 	d.table.Store(emptyTable())
 	return d
+}
+
+// lockInstance serializes Up and Down for one project+worktree and returns the
+// unlock func. The mutex is created under instMuMu and held for the whole
+// operation, so concurrent Up and Down calls cannot interleave.
+func (d *Daemon) lockInstance(project, worktree string) func() {
+	k := key(project, worktree, "")
+	d.instMuMu.Lock()
+	mu, ok := d.instMu[k]
+	if !ok {
+		mu = &sync.Mutex{}
+		d.instMu[k] = mu
+	}
+	d.instMuMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 func emptyTable() *router.Table {
@@ -154,6 +177,9 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 		return Instance{}, err
 	}
 
+	unlock := d.lockInstance(inst.Project, inst.Worktree)
+	defer unlock()
+
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
 		return Instance{}, err
@@ -212,6 +238,10 @@ func (d *Daemon) Down(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+
+	unlock := d.lockInstance(inst.Project, inst.Worktree)
+	defer unlock()
+
 	if err := d.mgr.DownAll(key(inst.Project, inst.Worktree, "")); err != nil {
 		return "", err
 	}
@@ -256,6 +286,11 @@ func (d *Daemon) Logs(path, service string, lines int) (string, error) {
 // services. Only a service that can answer gets a route: advertising a URL
 // nothing serves is worse than a 404.
 func (d *Daemon) rebuild() error {
+	// Holding the lock for compute plus Store means a slower older rebuild can
+	// never overwrite a newer table with a stale one.
+	d.rebuildMu.Lock()
+	defer d.rebuildMu.Unlock()
+
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
 		return err
