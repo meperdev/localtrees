@@ -86,8 +86,8 @@ func (d *Daemon) composeDown(p config.Project, s config.Service) error {
 }
 
 // dockerProbeTTL is how long a compose running-state probe is reused. The
-// dashboard polls every two seconds, so one probe per window is enough.
-var dockerProbeTTL = 2 * time.Second
+// dashboard polls every two seconds, so 5 s is one probe per few polls.
+var dockerProbeTTL = 5 * time.Second
 
 // invalidateDocker drops the cached probe so the next status reflects the
 // change immediately instead of waiting for the TTL.

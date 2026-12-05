@@ -290,3 +290,70 @@ exit 0
 		t.Fatalf("Up with the deadline disabled: %v", err)
 	}
 }
+
+// compose config is a read of the file, not a live probe: it gets its own
+// budget so shrinking probeTimeout does not make it fail.
+func TestComposeConfigUsesOwnTimeout(t *testing.T) {
+	shrink(t, &probeTimeout, 50*time.Millisecond)
+	shrink(t, &configTimeout, 3*time.Second)
+	fakeDocker(t, `case "$*" in
+  info) exit 0 ;;
+  *" config "*) /bin/sleep 0.3; printf '%s' '{"services":{"db":{"image":"x"}}}' ;;
+esac
+exit 0
+`)
+	if _, err := Detect().Config(t.TempDir(), "compose.yml"); err != nil {
+		t.Fatalf("Config with its own budget: %v", err)
+	}
+}
+
+// Detection must not share probeTimeout: a slow `docker info` is allowed its
+// full detect budget while probes stay short.
+func TestDetectionUsesOwnBudget(t *testing.T) {
+	shrink(t, &probeTimeout, 50*time.Millisecond)
+	shrink(t, &detectTimeout, 2*time.Second)
+	fakeDocker(t, `case "$*" in
+  info) /bin/sleep 0.3; exit 0 ;;
+esac
+exit 0
+`)
+	if err := Detect().Available(); err != nil {
+		t.Fatalf("Available with its own budget: %v", err)
+	}
+}
+
+// Within the retry window a failed detection is cached: no second `docker
+// info`.
+func TestDetectionNotRetriedWithinWindow(t *testing.T) {
+	shrink(t, &detectRetry, 5*time.Second)
+	logPath := fakeDocker(t, `case "$*" in
+  info) exit 1 ;;
+esac
+exit 0
+`)
+	c := Detect()
+	if err := c.Available(); err == nil {
+		t.Fatal("Available = nil, want the cached failure")
+	}
+	if err := c.Available(); err == nil {
+		t.Fatal("Available = nil on the cached retry, want the failure")
+	}
+	if got := countContaining(t, logPath, "info"); got != 1 {
+		t.Fatalf("detection calls = %d, want 1 inside the retry window", got)
+	}
+}
+
+func countContaining(t *testing.T, path, needle string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read calls log: %v", err)
+	}
+	n := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, needle) {
+			n++
+		}
+	}
+	return n
+}

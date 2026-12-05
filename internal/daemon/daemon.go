@@ -452,10 +452,6 @@ func (d *Daemon) downInstance(inst Instance) (string, error) {
 		return "", err
 	}
 
-	// This instance no longer uses the compose services. Only after removing
-	// it can keepDocker tell whether another instance still does.
-	d.removeDockerUser(inst.Project, inst.Worktree)
-
 	notice := ""
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
@@ -475,6 +471,10 @@ func (d *Daemon) downInstance(inst Instance) (string, error) {
 			}
 		}
 	}
+	// Only a successful stop clears this instance's claim; an early error
+	// keeps it registered so a later Down of another instance still sees the
+	// shared compose stack in use.
+	d.removeDockerUser(inst.Project, inst.Worktree)
 	return notice, d.rebuild()
 }
 

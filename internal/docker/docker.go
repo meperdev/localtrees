@@ -21,9 +21,11 @@ import (
 // fast; compose up can build images and boot a database, and down may need to
 // stop the containers first.
 var (
-	probeTimeout = 5 * time.Second
-	upTimeout    = 30 * time.Minute
-	downTimeout  = 2 * time.Minute
+	probeTimeout  = 5 * time.Second
+	configTimeout = 30 * time.Second
+	detectTimeout = 5 * time.Second
+	upTimeout     = 30 * time.Minute
+	downTimeout   = 2 * time.Minute
 
 	// detectRetry is how long a failed detection is cached before retrying.
 	// A success is cached for the process lifetime.
@@ -98,9 +100,10 @@ func (c *Client) resolve() {
 	c.at = time.Now()
 }
 
-// probe runs one detection command with the probe deadline.
+// probe runs one detection command with the detection deadline, separate from
+// the read-only probe budget so a slow daemon handshake does not shrink it.
 func (c *Client) probe(name string, args ...string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), detectTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = time.Second
@@ -171,7 +174,7 @@ func subcommand(args []string) string {
 // Config reads a compose file and returns its normalised JSON form. This does
 // not talk to the daemon, so it works before docker access is granted.
 func (c *Client) Config(dir, file string) (map[string]any, error) {
-	out, err := c.run(probeTimeout, dir, "compose", "-f", file, "config", "--format", "json")
+	out, err := c.run(configTimeout, dir, "compose", "-f", file, "config", "--format", "json")
 	if err != nil {
 		return nil, err
 	}

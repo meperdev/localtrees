@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"localtrees/internal/config"
 )
@@ -222,5 +223,98 @@ func TestDownKeepsComposeWhileAnotherInstanceUsesIt(t *testing.T) {
 	}
 	if got := countCalls(t, logPath, " down"); got != 1 {
 		t.Fatalf("compose down after down B = %d, want 1", got)
+	}
+}
+
+func shrinkDuration(t *testing.T, target *time.Duration, d time.Duration) {
+	t.Helper()
+	old := *target
+	*target = d
+	t.Cleanup(func() { *target = old })
+}
+
+// The probe cache must expire after dockerProbeTTL; shrink it instead of
+// waiting on the real five seconds.
+func TestProbeCacheExpires(t *testing.T) {
+	logPath := fakeProbeDocker(t)
+	shrinkDuration(t, &dockerProbeTTL, 50*time.Millisecond)
+	proj := t.TempDir()
+	cfg := t.TempDir()
+	body := `{"name":"P","dir":"` + proj + `","services":[
+		{"id":"db","compose":"docker-compose.yml","container":"db"}
+	]}`
+	if err := os.WriteFile(filepath.Join(cfg, "p.json"), []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	d := New(cfg, 80, t.TempDir())
+	inst := Instance{Project: "p", Worktree: "", Dir: proj}
+	if _, err := d.startInstance(inst, []string{"db"}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	store, _, err := config.LoadDir(cfg)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	p := store.Projects["p"]
+	db := p.Services[0]
+
+	if !d.composeRunning(p, db) {
+		t.Fatal("db reported down, want up")
+	}
+	_ = d.composeRunning(p, db) // cached
+	if got := countCalls(t, logPath, "ps -q db"); got != 1 {
+		t.Fatalf("probes inside the window = %d, want 1", got)
+	}
+	time.Sleep(2 * dockerProbeTTL)
+	_ = d.composeRunning(p, db)
+	if got := countCalls(t, logPath, "ps -q db"); got != 2 {
+		t.Fatalf("probes after expiry = %d, want 2", got)
+	}
+}
+
+// A Down that fails before stopping must keep the instance registered: the
+// other instance's later Down still sees the shared compose stack in use.
+func TestDownKeepsDockerUserWhenStopFails(t *testing.T) {
+	logPath := fakeDocker(t)
+	proj := t.TempDir()
+	cfg := t.TempDir()
+	writeComposeProject(t, cfg, proj, "db")
+
+	d := New(cfg, 80, t.TempDir())
+	store, _, err := config.LoadDir(cfg)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	p := store.Projects["p"]
+	instA := Instance{Project: p.ID, Worktree: "a", Dir: proj}
+	instB := Instance{Project: p.ID, Worktree: "b", Dir: proj}
+	if _, err := d.startInstance(instA, []string{"db"}); err != nil {
+		t.Fatalf("start A: %v", err)
+	}
+	if _, err := d.startInstance(instB, []string{"db"}); err != nil {
+		t.Fatalf("start B: %v", err)
+	}
+
+	gone := cfg + ".gone"
+	if err := os.Rename(cfg, gone); err != nil {
+		t.Fatalf("hide config: %v", err)
+	}
+	if _, err := d.downInstance(instA); err == nil {
+		t.Fatal("down A with no config dir returned nil, want an error")
+	}
+	if err := os.Rename(gone, cfg); err != nil {
+		t.Fatalf("restore config: %v", err)
+	}
+
+	notice, err := d.downInstance(instB)
+	if err != nil {
+		t.Fatalf("down B: %v", err)
+	}
+	if notice == "" {
+		t.Fatal("down B stopped compose although A is still registered")
+	}
+	if got := countCalls(t, logPath, " down"); got != 0 {
+		t.Fatalf("compose down = %d, want 0 while A stays registered", got)
 	}
 }
