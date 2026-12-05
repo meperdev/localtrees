@@ -11,6 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -207,6 +208,58 @@ func runtimeDir() string {
 
 func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock") }
 
+// probeSocketTimeout bounds the ownership check on an existing socket. It must
+// stay short: serve is deciding whether a daemon is alive, not doing real work.
+const probeSocketTimeout = 500 * time.Millisecond
+
+// probeDaemon asks an existing socket for the daemon identity. It does not use
+// client.New because that client's timeouts are tuned for real requests; the
+// claim decision must fail fast and never block serve on a silent socket.
+func probeDaemon(sock string) (client.Info, error) {
+	var info client.Info
+	dialer := &net.Dialer{Timeout: probeSocketTimeout}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", sock)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	c := &http.Client{Transport: tr, Timeout: probeSocketTimeout}
+
+	res, err := c.Get("http://unix/api/health")
+	if err != nil {
+		return info, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		return info, fmt.Errorf("health respondió %s", res.Status)
+	}
+	if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
+		return info, err
+	}
+	return info, nil
+}
+
+// claimSocket takes ownership of sock for a new serve. A socket whose daemon
+// still answers belongs to a running process: refuse instead of unlinking it,
+// because deleting a live socket leaves that daemon unreachable. Only a
+// leftover file nobody answers on is stale and can be removed.
+func claimSocket(sock string, probe func(string) (client.Info, error)) error {
+	if _, err := os.Lstat(sock); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info, err := probe(sock); err == nil {
+		return fmt.Errorf("ya hay un daemon escuchando en %s (pid %d); usá ese o bajalo antes", sock, info.PID)
+	}
+	if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("no pude limpiar el socket %s: %w", sock, err)
+	}
+	return nil
+}
+
 // ensureDaemon starts `localtrees serve` detached when nobody answers, so every
 // command works on a cold machine without the user managing a background job.
 //
@@ -326,7 +379,9 @@ func cmdServe(args []string) error {
 	if err := checkSocketPath(sock); err != nil {
 		return err
 	}
-	_ = os.Remove(sock)
+	if err := claimSocket(sock, probeDaemon); err != nil {
+		return err
+	}
 
 	d := daemon.New(c.configDir(), c.port, runtimeDir())
 	d.SetBind(*bind)

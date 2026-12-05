@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"localtrees/internal/client"
 )
@@ -278,4 +280,84 @@ func containsArg(args []string, flag, value string) bool {
 		}
 	}
 	return false
+}
+
+// claimSocket must never unlink a socket whose daemon still answers: that is
+// how the live daemon lost its control socket.
+func TestClaimSocketRefusesLiveDaemon(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "localtreesd.sock")
+	if err := os.WriteFile(sock, []byte("live"), 0o600); err != nil {
+		t.Fatalf("seed socket file: %v", err)
+	}
+	probed := ""
+	probe := func(path string) (client.Info, error) {
+		probed = path
+		return client.Info{OK: true, PID: 4242}, nil
+	}
+
+	err := claimSocket(sock, probe)
+	want := "ya hay un daemon escuchando en " + sock + " (pid 4242); usá ese o bajalo antes"
+	if err == nil || err.Error() != want {
+		t.Fatalf("claimSocket = %v, want %q", err, want)
+	}
+	if probed != sock {
+		t.Fatalf("probe called with %q, want %q", probed, sock)
+	}
+	if _, statErr := os.Stat(sock); statErr != nil {
+		t.Fatalf("claimSocket removed the live socket: %v", statErr)
+	}
+}
+
+// A socket file nobody answers on is stale: remove it so serve can bind.
+func TestClaimSocketRemovesStaleFile(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "localtreesd.sock")
+	if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
+		t.Fatalf("seed stale socket file: %v", err)
+	}
+	probe := func(string) (client.Info, error) {
+		return client.Info{}, errors.New("connection refused")
+	}
+
+	if err := claimSocket(sock, probe); err != nil {
+		t.Fatalf("claimSocket(stale) = %v, want nil", err)
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("stale socket still present (stat err = %v)", err)
+	}
+}
+
+// A missing socket needs no probe and no removal.
+func TestClaimSocketMissingFile(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "localtreesd.sock")
+	called := false
+	probe := func(string) (client.Info, error) {
+		called = true
+		return client.Info{}, nil
+	}
+
+	if err := claimSocket(sock, probe); err != nil {
+		t.Fatalf("claimSocket(missing) = %v, want nil", err)
+	}
+	if called {
+		t.Fatal("claimSocket probed a socket that does not exist")
+	}
+}
+
+// The production probe must give up within its 500 ms budget on a socket that
+// accepts connections but never answers, so serve cannot hang on a stale one.
+func TestProbeDaemonTimesOutOnSilentSocket(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "silent.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	start := time.Now()
+	if _, err := probeDaemon(sock); err == nil {
+		t.Fatal("probeDaemon accepted a socket that never answered")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("probeDaemon took %v, want it bounded near 500 ms", elapsed)
+	}
 }
