@@ -272,12 +272,14 @@ func namespace(raw map[string]any, key, projectName string) {
 		if ext, present := entry["external"]; present && ext != nil && ext != false {
 			continue
 		}
-		entry["name"] = projectName + "_" + name
+		entry["name"] = VolumeName(projectName, name)
 	}
 }
 
-// ComposeProjectName is the compose project for a localtrees project id.
-func ComposeProjectName(id string) string {
+// composeProjectNameWithPrefix sanitizes a project id the way every compose
+// project name is built. The prefix is the only difference between the current
+// name and the legacy `devstack-*` one migrate-volumes reads.
+func composeProjectNameWithPrefix(prefix, id string) string {
 	clean := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
@@ -291,7 +293,24 @@ func ComposeProjectName(id string) string {
 	if clean == "" {
 		clean = "project"
 	}
-	return "localtrees-" + clean
+	return prefix + "-" + clean
+}
+
+// ComposeProjectName is the compose project for a localtrees project id.
+func ComposeProjectName(id string) string {
+	return composeProjectNameWithPrefix("localtrees", id)
+}
+
+// ComposeProjectNameWithPrefix exposes the shared sanitizer to the legacy
+// migration, which reads `devstack-<id>` while keeping the same rules.
+func ComposeProjectNameWithPrefix(prefix, id string) string {
+	return composeProjectNameWithPrefix(prefix, id)
+}
+
+// VolumeName is the name Isolate gives a compose-managed top-level volume. It
+// is the single source for the migration target: never re-derive it elsewhere.
+func VolumeName(projectName, volume string) string {
+	return projectName + "_" + volume
 }
 
 // Up starts the isolated compose project.
@@ -313,4 +332,48 @@ func (c *Client) Running(dir, generated, projectName, service string) (bool, err
 		return false, err
 	}
 	return strings.TrimSpace(out) != "", nil
+}
+
+// Volumes lists every docker volume name. The migration filters it by the
+// legacy compose prefix; it never guesses a volume that docker did not report.
+func (c *Client) Volumes() ([]string, error) {
+	out, err := c.run(probeTimeout, "", "volume", "ls", "--format", "{{.Name}}")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			names = append(names, line)
+		}
+	}
+	return names, nil
+}
+
+// VolumeCreate creates an empty volume. It fails when the name already exists,
+// which is the guard that keeps a migration from overwriting a live target.
+func (c *Client) VolumeCreate(name string) error {
+	_, err := c.run(configTimeout, "", "volume", "create", name)
+	return err
+}
+
+// VolumeInUse reports whether any container, running or stopped, mounts the
+// volume. The migration refuses to copy while a stack holds either side.
+func (c *Client) VolumeInUse(name string) (bool, error) {
+	out, err := c.run(probeTimeout, "", "ps", "-q", "--filter", "volume="+name)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(out) != "", nil
+}
+
+// VolumeCopy copies the contents of src into the already-created dst through a
+// throwaway container, mounting the source read-only so it can never be
+// modified. It uses the compose up budget: a database volume takes time.
+func (c *Client) VolumeCopy(src, dst, image string) error {
+	_, err := c.run(upTimeout, "", "run", "--rm",
+		"-v", src+":/from:ro",
+		"-v", dst+":/to",
+		image, "sh", "-c", "cp -a /from/. /to/")
+	return err
 }

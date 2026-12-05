@@ -79,6 +79,8 @@ func run(args []string) error {
 		return cmdService(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
+	case "migrate-volumes":
+		return cmdMigrateVolumes(args[1:])
 	case "ui":
 		return cmdUI(args[1:])
 	case "switch", "sw":
@@ -119,6 +121,8 @@ func usage() {
   localtrees config   [--port N] get port | set port N  puerto del proxy guardado
   localtrees service  install|uninstall|status         autoarranque de usuario (Linux/macOS)
   localtrees doctor   [--json]                         chequea config, daemon y entorno
+  localtrees migrate-volumes [--from devstack] [--project ID] [--image alpine:3] [--apply]
+                                                       copia volúmenes del devstack legado
   localtrees serve    [--port N] [--bind 127.0.0.1]    el daemon
   localtrees version
 
@@ -527,7 +531,19 @@ func downFlagsConflict(all, pathSet bool) error {
 }
 
 func cmdStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	return statusLike("status", args, false)
+}
+
+// cmdResolve is the same view as status plus the declared task ids: it is what
+// the MCP resolve tool returns.
+func cmdResolve(args []string) error {
+	return statusLike("resolve", args, true)
+}
+
+// statusLike resolves the instance and prints it. The --json path uses the
+// compact MCP projection so both surfaces are byte-identical (P2.9).
+func statusLike(name string, args []string, withTasks bool) error {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	var c common
 	addCommon(fs, &c)
 	if err := fs.Parse(args); err != nil {
@@ -546,14 +562,10 @@ func cmdStatus(args []string) error {
 		return err
 	}
 	if c.json {
-		return encode(inst)
+		return printCompact(instanceView(inst, withTasks))
 	}
 	printInstance(inst)
 	return nil
-}
-
-func cmdResolve(args []string) error {
-	return cmdStatus(args)
 }
 
 func cmdURL(args []string) error {
@@ -640,7 +652,12 @@ func cmdRoutes(args []string) error {
 		return err
 	}
 	if c.json {
-		return encode(routes)
+		problems, err := cl.Problems()
+		if err != nil {
+			return err
+		}
+		info, _ := cl.Info()
+		return printCompact(routesEnvelope(routes, problems, info))
 	}
 	if len(routes) == 0 {
 		fmt.Println("sin rutas vivas: corré `localtrees up` en algún worktree")
@@ -708,6 +725,18 @@ func encode(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// printCompact writes the same compact JSON the MCP returns, newline included.
+// status, resolve and routes --json use it so an agent gets byte-identical
+// output whichever surface it picks (P2.9).
+func printCompact(v any) error {
+	s, err := encodeCompact(v)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(os.Stdout, s)
+	return err
 }
 
 func publicURL(host string, port int) string {

@@ -254,9 +254,25 @@ ninguna.
 - Config: si `~/.config/localtrees` no existe, se lee `~/.config/devstack` sin
   migrar ni reescribir. Cuando quieras, copia los JSON al directorio nuevo.
 - Docker: el prefijo compose cambió a `localtrees-<proyecto>`. Los volúmenes
-  `devstack-*` quedan intactos pero no se reutilizan; `migrate-volumes` llega
-  en U10c.
+  `devstack-*` quedan intactos pero no se reutilizan; `migrate-volumes` los
+  copia a los nombres nuevos (ver abajo).
 - MCP: el servidor y las tools son `localtrees_*`; actualiza el snippet.
+
+### Migrar volúmenes de devstack
+
+```
+localtrees migrate-volumes --from devstack            # simulación, es el default
+localtrees migrate-volumes --from devstack --apply    # copia
+```
+
+La simulación lista cada volumen legado, su nombre nuevo y los comandos exactos
+que correría `--apply`. La copia crea el volumen destino y lo llena con
+`cp -a`, montando el origen como `:ro`: **el origen nunca se borra ni se
+modifica**, y un destino que ya existe se omite. `--apply` se niega a empezar si
+algún contenedor usa el origen o el destino, así que bajá antes los stacks
+(`localtrees down --all` y el `docker compose down` del proyecto viejo).
+`--project ID` limita la migración a un proyecto y `--image` elige la imagen
+efímera (default `alpine:3`). Es solo CLI, nunca se expone por MCP.
 
 ## Estado
 
@@ -272,6 +288,7 @@ ninguna.
 - [x] `switch` con fzf y fallback numerado
 - [x] `bar` como adaptador (plain/waybar/json)
 - [x] Servicios docker con compose aislado y puertos en `127.0.0.1`
+- [x] Migración de volúmenes `devstack-*` (`migrate-volumes`)
 - [x] Tareas declaradas con `needs`, jobs y código de salida
 - [x] Rutas por path (`/api` en el host del proyecto)
 - [x] Autoarranque de usuario (systemd / LaunchAgent), `make install` y `doctor`
@@ -283,7 +300,6 @@ ninguna.
 
 1. **macOS nativo:** la adopción tras un reinicio necesita una fuente de start
    time en macOS; hoy el binario compila y corre, pero no adopta hijos.
-2. **`migrate-volumes --from devstack`:** la migración de datos queda en U10c.
 
 El hardening U1–U11 (locks y generación, auth de mutaciones, jobs, validación
 de config, contrato MCP, adopción, health con wait, docker con timeouts, rutas

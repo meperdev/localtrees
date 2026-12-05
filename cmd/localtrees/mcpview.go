@@ -84,6 +84,28 @@ func routesView(routes []router.Route) []mcpRoute {
 	return out
 }
 
+// routesResponse is the global envelope: the live table, the rebuild problems
+// and the daemon identity. Both the MCP tool and `routes --json` return exactly
+// this, so an agent sees the same bytes on either surface.
+type routesResponse struct {
+	Routes   []mcpRoute `json:"routes"`
+	Problems []string   `json:"problems"`
+	Daemon   mcpDaemon  `json:"daemon"`
+}
+
+// routesEnvelope builds the shared routes projection. Problems is always an
+// array: an agent must never have to special case a null field.
+func routesEnvelope(routes []router.Route, problems []string, info client.Info) routesResponse {
+	if problems == nil {
+		problems = []string{}
+	}
+	return routesResponse{
+		Routes:   routesView(routes),
+		Problems: problems,
+		Daemon:   daemonView(info),
+	}
+}
+
 // encodeCompact is the only JSON the MCP should emit. Indentation is pure cost
 // when the reader is a model.
 func encodeCompact(v any) (string, error) {

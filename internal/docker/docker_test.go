@@ -211,6 +211,42 @@ func TestComposeProjectName(t *testing.T) {
 	}
 }
 
+// The legacy devstack migration names the old compose project with the same
+// sanitizer ComposeProjectName uses, only a different prefix.
+func TestComposeProjectNameWithPrefix(t *testing.T) {
+	cases := map[string]string{
+		"meperpos":       "devstack-meperpos",
+		"MeperPOS":       "devstack-meperpos",
+		"meperpos-loans": "devstack-meperpos-loans",
+		"weird id":       "devstack-weird-id",
+		"":               "devstack-project",
+	}
+	for in, want := range cases {
+		if got := composeProjectNameWithPrefix("devstack", in); got != want {
+			t.Errorf("composeProjectNameWithPrefix(devstack, %q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// VolumeName must be exactly the name Isolate gives the same top-level volume,
+// so migrate-volumes can derive its target without re-implementing the rule.
+func TestVolumeNameMatchesIsolate(t *testing.T) {
+	raw := decode(t)
+	project := ComposeProjectName("meperpos")
+
+	got, _, err := Isolate(raw, project, "postgres-db", 5434)
+	if err != nil {
+		t.Fatalf("Isolate: %v", err)
+	}
+	isolated := got["volumes"].(map[string]any)["postgres_data"].(map[string]any)["name"]
+	if want := VolumeName(project, "postgres_data"); isolated != want {
+		t.Fatalf("Isolate named the volume %v, VolumeName says %q", isolated, want)
+	}
+	if isolated != "localtrees-meperpos_postgres_data" {
+		t.Errorf("volume name = %v, want localtrees-meperpos_postgres_data", isolated)
+	}
+}
+
 // A hung `docker compose ps` must not block the caller forever: the probe
 // timeout cancels the child and returns an English error naming the duration.
 func TestProbeTimesOut(t *testing.T) {
