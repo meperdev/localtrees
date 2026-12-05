@@ -24,6 +24,7 @@ import (
 	"localtrees/internal/client"
 	"localtrees/internal/daemon"
 	"localtrees/internal/proc"
+	"localtrees/internal/router"
 )
 
 const version = "0.2.0-dev"
@@ -579,13 +580,15 @@ func cmdRoutes(args []string) error {
 		return nil
 	}
 	for _, r := range routes {
-		host := r.Host
-		if r.Path != "" {
-			host += r.Path
-		}
-		fmt.Printf("%-48s -> %s\n", publicURL(host, c.port), r.Target)
+		fmt.Println(routeLine(r, c.port))
 	}
 	return nil
+}
+
+// routeLine formats one line of `localtrees routes`. The port belongs to the
+// host, before the path: http://host:7080/api, never http://host/api:7080.
+func routeLine(r router.Route, port int) string {
+	return fmt.Sprintf("%-48s -> %s", publicURL(r.Host, port)+r.Path, r.Target)
 }
 
 func cmdLogs(args []string) error {
