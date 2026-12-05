@@ -16,10 +16,11 @@ const (
 // Shared defaults for the logs and task budgets. The schemas and the handler
 // both use these so an omitted value cannot drift from what is advertised.
 const (
-	DefaultLogLines    = 80
-	DefaultMaxBytes    = 8192
-	DefaultWaitSeconds = 30
-	MaxWaitSeconds     = 55
+	DefaultLogLines      = 80
+	DefaultMaxBytes      = 8192
+	DefaultWaitSeconds   = 30
+	DefaultUpWaitSeconds = 20
+	MaxWaitSeconds       = 55
 )
 
 // ToolDef is one advertised tool. It is the single source of truth for the
@@ -109,6 +110,10 @@ func toolDefs() []ToolDef {
 		"type": "integer", "minimum": 0, "maximum": MaxWaitSeconds, "default": DefaultWaitSeconds,
 		"description": "Seconds to wait.",
 	}
+	upWait := map[string]any{
+		"type": "integer", "minimum": 0, "maximum": MaxWaitSeconds, "default": DefaultUpWaitSeconds,
+		"description": "Seconds to wait for health.",
+	}
 	taskSchema := object(map[string]any{
 		"path":      path,
 		"id":        taskID,
@@ -155,7 +160,7 @@ func toolDefs() []ToolDef {
 			Title:       "Start services",
 			Description: "Starts the worktree's services (all, or the listed ids) and publishes their hostnames. Running services are left as they are.",
 			Effect:      EffectStart,
-			Schema:      object(map[string]any{"path": path, "services": services}),
+			Schema:      object(map[string]any{"path": path, "services": services, "wait": upWait}),
 		},
 		{
 			Name:        "localtrees_down",

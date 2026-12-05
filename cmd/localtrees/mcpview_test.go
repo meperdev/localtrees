@@ -64,6 +64,28 @@ func TestInstanceViewDropsNoise(t *testing.T) {
 	}
 }
 
+// The retry hint only appears when the daemon set it.
+func TestInstanceViewCarriesRetryAfter(t *testing.T) {
+	inst := sample()
+	inst.RetryAfterMS = 2000
+	raw, err := json.Marshal(instanceView(inst, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"retry_after_ms":2000`) {
+		t.Errorf("projection lost retry_after_ms: %s", raw)
+	}
+
+	inst.RetryAfterMS = 0
+	raw, err = json.Marshal(instanceView(inst, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "retry_after_ms") {
+		t.Errorf("projection carries an empty retry_after_ms: %s", raw)
+	}
+}
+
 func TestStatusViewOmitsTasks(t *testing.T) {
 	got := instanceView(sample(), false)
 	if got.Tasks != nil {

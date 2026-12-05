@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -423,6 +424,86 @@ func TestDownUpCyclesKeepTheLatestLease(t *testing.T) {
 	if other == last.Port {
 		t.Fatalf("port %d of the latest proc was released by a stale goroutine", last.Port)
 	}
+}
+
+// A health URL makes a service ready only for a 2xx or 3xx answer. A 4xx or
+// 5xx means the server is answering but the app is not ready yet.
+func TestHealthyRequires2xxOr3xx(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		want   bool
+	}{
+		{"no content", http.StatusNoContent, true},
+		{"redirect", http.StatusFound, true},
+		{"not found", http.StatusNotFound, false},
+		{"server error", http.StatusInternalServerError, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+			}))
+			defer srv.Close()
+			if got := healthy(srv.URL, 0); got != tt.want {
+				t.Errorf("healthy(%d) = %v, want %v", tt.status, got, tt.want)
+			}
+		})
+	}
+}
+
+// statusOf returns the current state of one key, or "" when it is unknown.
+func statusOf(m *Manager, key string) string {
+	for _, st := range m.List() {
+		if st.Key == key {
+			return st.State
+		}
+	}
+	return ""
+}
+
+// Without a health URL, readiness means the assigned port accepts TCP: a live
+// process that never listens is still starting, not up.
+func TestNoHealthURLMeansPortAccepts(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not on PATH")
+	}
+	m, _, _ := newManager(t)
+	work := t.TempDir()
+
+	dead := Spec{Key: "p//dead", Project: "p", Service: "dead", Cmd: "sleep 30", Dir: work}
+	if _, err := m.Up(dead); err != nil {
+		t.Fatalf("Up dead: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Down(dead.Key) })
+
+	live := Spec{
+		Key:     "p//live",
+		Project: "p",
+		Service: "live",
+		Cmd:     "exec python3 -m http.server $PORT --bind 127.0.0.1",
+		Dir:     work,
+	}
+	if _, err := m.Up(live); err != nil {
+		t.Fatalf("Up live: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Down(live.Key) })
+
+	if got := statusOf(m, dead.Key); got != "starting" {
+		t.Errorf("process without a listener = %q, want starting", got)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if statusOf(m, live.Key) == "up" {
+			if got := statusOf(m, dead.Key); got != "starting" {
+				t.Errorf("process without a listener = %q, want starting", got)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("python http.server never became up")
 }
 
 func TestLogsArePrivate(t *testing.T) {

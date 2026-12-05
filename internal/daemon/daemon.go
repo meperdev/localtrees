@@ -51,6 +51,9 @@ type Instance struct {
 	URL      string        `json:"url,omitempty"` // the service to open
 	Services []ServiceView `json:"services"`
 	Tasks    []TaskView    `json:"tasks,omitempty"`
+	// RetryAfterMS is set when a requested service is still starting after an
+	// Up wait: the client should retry its status read after that many ms.
+	RetryAfterMS int `json:"retry_after_ms,omitempty"`
 }
 
 // Daemon holds the runtime state.
@@ -238,28 +241,75 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 	return d.instance(chosen[0].project, chosen[0].wt, states(d.mgr.List())), nil
 }
 
-// Up starts the requested services (all managed ones by default) and rebuilds
-// the route table.
+// How long Up waits for services and how often it probes while waiting.
+const (
+	// DefaultUpWait is the wait applied by Up when the caller passes none.
+	DefaultUpWait = 20 * time.Second
+	maxUpWait     = 55 * time.Second
+	upWaitPoll    = 250 * time.Millisecond
+	upRetryAfter  = 2000
+)
+
+// upTarget is one managed service UpWait polls after starting: its supervisor
+// key, service id and the per-service wait cap from config (0 means none).
+type upTarget struct {
+	key     string
+	service string
+	cap     time.Duration
+}
+
+// Up starts the requested services (all managed ones by default) and waits up
+// to the default budget for them to become ready.
 func (d *Daemon) Up(path string, only []string) (Instance, error) {
+	return d.UpWait(path, only, DefaultUpWait)
+}
+
+// UpWait starts the requested services, rebuilds the route table and waits up
+// to wait for every requested managed service to reach up or exited. The
+// per-instance lock is released before polling: the probes only read state, so
+// a concurrent Down is never blocked behind the wait. A service still starting
+// comes back with RetryAfterMS set.
+func (d *Daemon) UpWait(path string, only []string, wait time.Duration) (Instance, error) {
 	inst, err := d.Resolve(path)
 	if err != nil {
 		return Instance{}, err
 	}
 
+	targets, err := d.startInstance(inst, only)
+	if err != nil {
+		return Instance{}, err
+	}
+
+	deadline := time.Now().Add(wait)
+	d.waitReady(targets, deadline)
+
+	out, err := d.Resolve(path)
+	if err != nil {
+		return Instance{}, err
+	}
+	if anyStarting(out, targets) {
+		out.RetryAfterMS = upRetryAfter
+	}
+	return out, nil
+}
+
+// startInstance holds the per-instance lock while it starts services and
+// rebuilds, and returns the services UpWait must poll.
+func (d *Daemon) startInstance(inst Instance, only []string) ([]upTarget, error) {
 	unlock := d.lockInstance(inst.Project, inst.Worktree)
 	defer unlock()
 
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return Instance{}, errorf(CodeConfigInvalid, "%v", err)
+		return nil, errorf(CodeConfigInvalid, "%v", err)
 	}
 	p, ok := store.Projects[inst.Project]
 	if !ok {
-		return Instance{}, errorf(CodeConfigInvalid, "project %q disappeared from config", inst.Project)
+		return nil, errorf(CodeConfigInvalid, "project %q disappeared from config", inst.Project)
 	}
 
 	if bad := unknownService(p, only); bad != "" {
-		return Instance{}, errorf(CodeUnknownService, "unknown service %q in %s", bad, p.ID)
+		return nil, errorf(CodeUnknownService, "unknown service %q in %s", bad, p.ID)
 	}
 
 	for _, s := range p.Services {
@@ -267,10 +317,11 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			continue
 		}
 		if err := d.composeUp(p, s); err != nil {
-			return Instance{}, err
+			return nil, err
 		}
 	}
 
+	targets := make([]upTarget, 0, len(p.Services))
 	for _, s := range p.Services {
 		if s.Cmd == "" || !wanted(only, s.ID) {
 			continue
@@ -280,10 +331,11 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			dir = filepath.Join(inst.Dir, s.Dir)
 		}
 		if !worktree.DirExists(dir) {
-			return Instance{}, errorf(CodeStartFailed, "service %q: directory %s does not exist", s.ID, dir)
+			return nil, errorf(CodeStartFailed, "service %q: directory %s does not exist", s.ID, dir)
 		}
+		k := key(inst.Project, inst.Worktree, s.ID)
 		_, err := d.mgr.Up(supervisor.Spec{
-			Key:       key(inst.Project, inst.Worktree, s.ID),
+			Key:       k,
 			Project:   inst.Project,
 			Worktree:  inst.Worktree,
 			Service:   s.ID,
@@ -293,14 +345,73 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			Port:      s.Port,
 		})
 		if err != nil {
-			return Instance{}, errorf(CodeStartFailed, "service %q: %w", s.ID, err)
+			return nil, errorf(CodeStartFailed, "service %q: %w", s.ID, err)
 		}
+		targets = append(targets, upTarget{key: k, service: s.ID, cap: time.Duration(s.Wait) * time.Second})
 	}
 
 	if err := d.rebuild(); err != nil {
-		return Instance{}, err
+		return nil, err
 	}
-	return d.Resolve(path)
+	return targets, nil
+}
+
+// waitReady polls the started services until each is up or exited, until a
+// service's own wait cap passes, or until the deadline. Probes go through
+// Manager.List, which runs them outside its lock.
+func (d *Daemon) waitReady(targets []upTarget, deadline time.Time) {
+	if len(targets) == 0 {
+		return
+	}
+	// Cap each service at its config wait when that is smaller than the
+	// caller's budget; a zero cap leaves the caller's budget in charge.
+	caps := make([]time.Time, len(targets))
+	start := time.Now()
+	for i, t := range targets {
+		caps[i] = deadline
+		if t.cap > 0 {
+			if own := start.Add(t.cap); own.Before(caps[i]) {
+				caps[i] = own
+			}
+		}
+	}
+
+	for {
+		now := time.Now()
+		live := make(map[string]string, len(targets))
+		for _, st := range d.mgr.List() {
+			live[st.Key] = st.State
+		}
+		pending := false
+		for i, t := range targets {
+			state, known := live[t.key]
+			if known && (state == "up" || state == "exited") {
+				continue
+			}
+			if now.After(caps[i]) || now.After(deadline) {
+				continue
+			}
+			pending = true
+		}
+		if !pending {
+			return
+		}
+		time.Sleep(upWaitPoll)
+	}
+}
+
+// anyStarting reports whether a polled service is still starting in inst.
+func anyStarting(inst Instance, targets []upTarget) bool {
+	wantedIDs := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		wantedIDs[t.service] = true
+	}
+	for _, sv := range inst.Services {
+		if wantedIDs[sv.ID] && sv.State == "starting" {
+			return true
+		}
+	}
+	return false
 }
 
 // Down stops every managed service of the instance and rebuilds routes. The
@@ -700,6 +811,7 @@ func (d *Daemon) API() http.Handler {
 		var body struct {
 			Path     string   `json:"path"`
 			Services []string `json:"services"`
+			WaitMS   *int     `json:"wait_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
@@ -709,7 +821,11 @@ func (d *Daemon) API() http.Handler {
 			writeErr(w, errorf(CodeInvalidArguments, "missing path"))
 			return
 		}
-		inst, err := d.Up(body.Path, body.Services)
+		wait := DefaultUpWait
+		if body.WaitMS != nil {
+			wait = upWait(*body.WaitMS)
+		}
+		inst, err := d.UpWait(body.Path, body.Services, wait)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -845,6 +961,18 @@ func (d *Daemon) API() http.Handler {
 	})
 
 	return mux
+}
+
+// upWait clamps a client-supplied up wait in milliseconds to [0, 55 s], always
+// below the client's 120 s timeout.
+func upWait(ms int) time.Duration {
+	if ms < 0 {
+		ms = 0
+	}
+	if ms > int(maxUpWait/time.Millisecond) {
+		ms = int(maxUpWait / time.Millisecond)
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // taskWait clamps a client-supplied wait in milliseconds to [0, 60 s], keeping

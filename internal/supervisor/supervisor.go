@@ -5,6 +5,7 @@ package supervisor
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -388,11 +389,13 @@ func (s snap) status() Status {
 	return st
 }
 
-// healthy probes an optional health URL. No URL means "the process is alive",
-// which is the best signal available without assuming an HTTP service.
+// healthy reports whether a service is ready. With a health URL, only a 2xx or
+// 3xx answer counts: a 4xx/5xx means the server answers but the app is not
+// ready (or is broken). Without a health URL, readiness means the assigned
+// loopback port accepts TCP; a process that is merely alive is not up yet.
 func healthy(tpl string, port int) bool {
 	if tpl == "" {
-		return true
+		return portAccepts(port)
 	}
 	u := strings.ReplaceAll(tpl, "{port}", strconv.Itoa(port))
 	client := http.Client{Timeout: 700 * time.Millisecond}
@@ -401,7 +404,21 @@ func healthy(tpl string, port int) bool {
 		return false
 	}
 	res.Body.Close()
-	return res.StatusCode < 500
+	return res.StatusCode >= 200 && res.StatusCode < 400
+}
+
+// portAccepts dials the loopback address the daemon assigned. A refused or
+// timed-out connect means the service is still starting.
+func portAccepts(port int) bool {
+	if port <= 0 {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 300*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
 }
 
 func safeName(key string) string {

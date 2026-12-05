@@ -239,6 +239,79 @@ func TestTaskResultMapping(t *testing.T) {
 	}
 }
 
+// An exited requested service turns up into a coded error that names the log to
+// read, carrying the instance projection for context.
+func TestUpResultMapsExitedServiceToStartFailed(t *testing.T) {
+	inst := daemon.Instance{
+		Project: "p",
+		Services: []daemon.ServiceView{
+			{ID: "web", Managed: true, State: "up", URL: "http://web.p.localhost"},
+			{ID: "api", Managed: true, State: "exited"},
+		},
+	}
+
+	got := upResult(inst, nil)
+	if !got.IsError {
+		t.Fatalf("exited service did not produce an error result: %s", got.Text)
+	}
+	var body struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+			Next    *struct {
+				Tool string         `json:"tool"`
+				Args map[string]any `json:"args"`
+			} `json:"next"`
+		} `json:"error"`
+		Instance struct {
+			Project  string `json:"project"`
+			Services []struct {
+				ID    string `json:"id"`
+				State string `json:"state"`
+			} `json:"services"`
+		} `json:"instance"`
+	}
+	if err := json.Unmarshal([]byte(got.Text), &body); err != nil {
+		t.Fatalf("decode %q: %v", got.Text, err)
+	}
+	if body.Error.Code != mcp.CodeStartFailed {
+		t.Errorf("code = %q, want %q", body.Error.Code, mcp.CodeStartFailed)
+	}
+	if want := "service api exited during start"; body.Error.Message != want {
+		t.Errorf("message = %q, want %q", body.Error.Message, want)
+	}
+	if body.Error.Next == nil || body.Error.Next.Tool != "localtrees_logs" {
+		t.Fatalf("next = %+v, want localtrees_logs", body.Error.Next)
+	}
+	if svc := body.Error.Next.Args["service"]; svc != "api" {
+		t.Errorf("next args service = %v, want api", svc)
+	}
+	if body.Instance.Project != "p" {
+		t.Errorf("instance projection missing: %+v", body.Instance)
+	}
+
+	// A service the caller did not ask for must not fail the call.
+	if got := upResult(inst, []string{"web"}); got.IsError {
+		t.Errorf("unrequested exited service failed the call: %s", got.Text)
+	}
+}
+
+// A starting service makes the projection carry the retry hint.
+func TestUpResultCarriesRetryAfter(t *testing.T) {
+	inst := daemon.Instance{
+		Project:      "p",
+		RetryAfterMS: 2000,
+		Services:     []daemon.ServiceView{{ID: "web", Managed: true, State: "starting"}},
+	}
+	got := upResult(inst, nil)
+	if got.IsError {
+		t.Fatalf("starting service returned an error: %s", got.Text)
+	}
+	if !strings.Contains(got.Text, `"retry_after_ms":2000`) {
+		t.Errorf("projection lost retry_after_ms: %s", got.Text)
+	}
+}
+
 func TestDaemonUnavailableIsEnglish(t *testing.T) {
 	const original = "dial unix /run/localtrees.sock: connect: connection refused"
 	got := mcpError(errors.New(original))

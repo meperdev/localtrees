@@ -154,6 +154,43 @@ func TestToolTitlesAnnotationsAndSchemas(t *testing.T) {
 	}
 }
 
+// localtrees_up advertises the same wait range the handler enforces.
+func TestUpToolAdvertisesWait(t *testing.T) {
+	cs := newTestSession(t, func(context.Context, string, map[string]any) Result { return Result{Text: "ok"} })
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name != "localtrees_up" {
+			continue
+		}
+		schema, ok := tool.InputSchema.(map[string]any)
+		if !ok {
+			t.Fatalf("up input schema is %T, want object", tool.InputSchema)
+		}
+		props, ok := schema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("up schema has no properties: %+v", schema)
+		}
+		wait, ok := props["wait"].(map[string]any)
+		if !ok {
+			t.Fatalf("up schema has no wait property: %+v", props)
+		}
+		for key, want := range map[string]float64{
+			"minimum": 0,
+			"maximum": float64(MaxWaitSeconds),
+			"default": float64(DefaultUpWaitSeconds),
+		} {
+			if got, ok := wait[key].(float64); !ok || got != want {
+				t.Errorf("up wait %s = %v, want %v", key, wait[key], want)
+			}
+		}
+		return
+	}
+	t.Fatal("localtrees_up is not advertised")
+}
+
 func TestContractIsEnglishOnly(t *testing.T) {
 	cs := newTestSession(t, func(context.Context, string, map[string]any) Result { return Result{Text: "ok"} })
 	res, err := cs.ListTools(context.Background(), nil)

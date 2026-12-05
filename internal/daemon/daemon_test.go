@@ -137,7 +137,9 @@ func TestUpConcurrentSameInstanceStartsOneProcess(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, errs[i] = d.Up(proj, nil)
+			// A short wait keeps this serialization test fast; the default
+			// wait path is covered by wait_test.go.
+			_, errs[i] = d.UpWait(proj, nil, 0)
 		}()
 	}
 	wg.Wait()
@@ -169,7 +171,7 @@ func TestConcurrentRebuildAndUpDownIsRaceFree(t *testing.T) {
 		wg.Add(3)
 		go func() {
 			defer wg.Done()
-			if _, err := d.Up(proj, nil); err != nil {
+			if _, err := d.UpWait(proj, nil, 0); err != nil {
 				errCh <- err
 			}
 		}()
@@ -212,10 +214,10 @@ func TestAPIDownAllStopsEverything(t *testing.T) {
 	d := New(cfg, 80, runtime)
 	t.Cleanup(func() { _ = d.DownAll() })
 
-	if _, err := d.Up(projA, nil); err != nil {
+	if _, err := d.UpWait(projA, nil, 0); err != nil {
 		t.Fatalf("Up A: %v", err)
 	}
-	if _, err := d.Up(projB, nil); err != nil {
+	if _, err := d.UpWait(projB, nil, 0); err != nil {
 		t.Fatalf("Up B: %v", err)
 	}
 

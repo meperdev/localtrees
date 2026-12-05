@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -52,6 +53,23 @@ type mcpArgs struct {
 	ID       string   `json:"id"`
 	Job      string   `json:"job"`
 	Wait     *int     `json:"wait"`
+}
+
+// upWait resolves the up wait budget. nil means the argument was omitted and
+// the shared default applies; an explicit value is honoured and clamped to the
+// schema range.
+func upWait(p *int) time.Duration {
+	if p == nil {
+		return mcp.DefaultUpWaitSeconds * time.Second
+	}
+	v := *p
+	if v < 0 {
+		v = 0
+	}
+	if v > mcp.MaxWaitSeconds {
+		v = mcp.MaxWaitSeconds
+	}
+	return time.Duration(v) * time.Second
 }
 
 // taskWait resolves the task's wait budget. nil means the argument was omitted
@@ -136,11 +154,11 @@ func (h *mcpHandler) handle(ctx context.Context, tool string, raw map[string]any
 			&mcp.Next{Tool: "localtrees_resolve"}, nil)
 
 	case "localtrees_up":
-		inst, err := cl.Up(path, a.Services)
+		inst, err := cl.UpWait(ctx, path, a.Services, upWait(a.Wait))
 		if err != nil {
 			return mcpError(err)
 		}
-		return jsonResult(instanceView(inst, true))
+		return upResult(inst, a.Services)
 
 	case "localtrees_down":
 		notice, err := cl.Down(path)
@@ -231,6 +249,33 @@ func runTask(ctx context.Context, cl *client.Client, path string, a mcpArgs) mcp
 		return mcpError(err)
 	}
 	return taskResult(res, maxBytes)
+}
+
+// upResult maps a started instance to the MCP envelope. A requested service
+// that exited during the start is an error that points at its log; anything
+// else is the normal projection, retry hint included when it is set.
+func upResult(inst daemon.Instance, only []string) mcp.Result {
+	if id := exitedService(inst, only); id != "" {
+		return mcp.ErrorResult(mcp.CodeStartFailed, "service "+id+" exited during start",
+			&mcp.Next{Tool: "localtrees_logs", Args: map[string]any{"service": id}},
+			map[string]any{"instance": instanceView(inst, true)})
+	}
+	return jsonResult(instanceView(inst, true))
+}
+
+// exitedService returns the first exited service the caller asked for, or "".
+// An empty only list means every service was requested.
+func exitedService(inst daemon.Instance, only []string) string {
+	for _, sv := range inst.Services {
+		if sv.State != "exited" {
+			continue
+		}
+		if len(only) > 0 && !slices.Contains(only, sv.ID) {
+			continue
+		}
+		return sv.ID
+	}
+	return ""
 }
 
 // mcpError is the pure mapping from a client error to the coded MCP envelope.

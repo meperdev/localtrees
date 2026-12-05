@@ -1,6 +1,8 @@
 package client
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeTaskServer serves POST /api/task with a fixed JSON body over a unix
@@ -171,6 +174,59 @@ func TestTaskDoneIsNotAnError(t *testing.T) {
 	}
 	if res.Exit != 3 {
 		t.Errorf("exit = %d, want 3", res.Exit)
+	}
+}
+
+// fakeUpServer records the decoded POST /api/up body and answers an empty
+// instance. The socket lives in a short temp dir due to the unix path limit.
+func fakeUpServer(t *testing.T) (string, chan map[string]any) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "lt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sock := filepath.Join(dir, "s.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodies := make(chan map[string]any, 2)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/up", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode up body: %v", err)
+		}
+		bodies <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return sock, bodies
+}
+
+// UpWait sends its budget; Up leaves wait_ms out so the daemon default applies.
+func TestUpWaitSendsWaitAndUpOmitsIt(t *testing.T) {
+	sock, bodies := fakeUpServer(t)
+
+	if _, err := New(sock).UpWait(context.Background(), "/x", []string{"web"}, 5*time.Second); err != nil {
+		t.Fatalf("UpWait: %v", err)
+	}
+	body := <-bodies
+	if got := body["wait_ms"]; got != float64(5000) {
+		t.Errorf("wait_ms = %v, want 5000", got)
+	}
+
+	if _, err := New(sock).Up("/x", []string{"web"}); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	body = <-bodies
+	if _, ok := body["wait_ms"]; ok {
+		t.Errorf("Up sent wait_ms = %v, want it omitted", body["wait_ms"])
 	}
 }
 

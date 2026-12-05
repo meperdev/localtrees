@@ -62,14 +62,31 @@ func (c *Client) Instances() ([]daemon.Instance, error) {
 	return out, err
 }
 
-// Up starts services for the instance at path.
+// Up starts services for the instance at path and lets the daemon apply its
+// default wait for health.
 func (c *Client) Up(path string, services []string) (daemon.Instance, error) {
+	return c.up(context.Background(), path, services, nil)
+}
+
+// UpWait starts services and waits up to wait for them to become ready.
+func (c *Client) UpWait(ctx context.Context, path string, services []string, wait time.Duration) (daemon.Instance, error) {
+	ms := int(wait.Milliseconds())
+	return c.up(ctx, path, services, &ms)
+}
+
+// up sends the shared up request. A nil waitMS omits wait_ms so the daemon's
+// default applies.
+func (c *Client) up(ctx context.Context, path string, services []string, waitMS *int) (daemon.Instance, error) {
 	var out daemon.Instance
 	abs, err := absPath(path)
 	if err != nil {
 		return out, err
 	}
-	err = c.post(context.Background(), "/api/up", map[string]any{"path": abs, "services": services}, &out)
+	body := map[string]any{"path": abs, "services": services}
+	if waitMS != nil {
+		body["wait_ms"] = *waitMS
+	}
+	err = c.post(ctx, "/api/up", body, &out)
 	return out, err
 }
 

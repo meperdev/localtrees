@@ -23,12 +23,15 @@ that worktree to a free one. A foreign process is never killed.
 
 ```
 localtrees_resolve -> {"project":"meperpos","services":[{"id":"api","state":"down"}],"tasks":["seed"]}
-localtrees_up      -> {"project":"meperpos","url":"http://meperpos.localhost","services":[{"id":"api","state":"starting"}]}
+localtrees_up      -> {"project":"meperpos","url":"http://meperpos.localhost","services":[{"id":"api","state":"up"}]}
 localtrees_url     -> "http://meperpos.localhost"
 ```
 
-`localtrees_up` returns before the processes finish compiling. If the user asks
-"is it ready?", `localtrees_status` is the answer; do not call `up` again.
+`localtrees_up` waits up to `wait` seconds (default 20, max 55) for each
+service to answer: a health URL for HTTP 200-399, or otherwise its assigned
+port. A service still starting comes back with `"retry_after_ms":2000`; wait
+and call `localtrees_status`, do not call `up` again. A service that exited is
+an error with code `start_failed` and a `next` pointing at `localtrees_logs`.
 
 ### Diagnose
 

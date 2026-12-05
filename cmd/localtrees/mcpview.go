@@ -12,11 +12,12 @@ import (
 // decision survive: an agent never needs the repo path twice, the service
 // label, the backend target, or the port it is forbidden to mention.
 type mcpInstance struct {
-	Project  string       `json:"project"`
-	Worktree string       `json:"worktree,omitempty"`
-	URL      string       `json:"url,omitempty"`
-	Services []mcpService `json:"services"`
-	Tasks    []string     `json:"tasks,omitempty"`
+	Project      string       `json:"project"`
+	Worktree     string       `json:"worktree,omitempty"`
+	URL          string       `json:"url,omitempty"`
+	Services     []mcpService `json:"services"`
+	Tasks        []string     `json:"tasks,omitempty"`
+	RetryAfterMS int          `json:"retry_after_ms,omitempty"`
 }
 
 type mcpService struct {
@@ -37,9 +38,10 @@ type mcpRoute struct {
 // much as three strings.
 func instanceView(inst daemon.Instance, withTasks bool) mcpInstance {
 	out := mcpInstance{
-		Project:  inst.Project,
-		Worktree: inst.Worktree,
-		URL:      inst.URL,
+		Project:      inst.Project,
+		Worktree:     inst.Worktree,
+		URL:          inst.URL,
+		RetryAfterMS: inst.RetryAfterMS,
 	}
 	for _, s := range inst.Services {
 		out.Services = append(out.Services, mcpService{ID: s.ID, State: s.State, URL: s.URL})

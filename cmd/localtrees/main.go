@@ -92,7 +92,8 @@ func run(args []string) error {
 func usage() {
 	fmt.Print(`localtrees — ruteo local por hostname para worktrees en paralelo
 
-  localtrees up       [--path DIR] [--service id]...   levanta el stack del worktree
+  localtrees up       [--path DIR] [--service id]... [--wait N]
+                                                       levanta el stack del worktree
   localtrees down     [--path DIR] [--all]             lo baja (--all: todos los worktrees)
   localtrees status   [--path DIR] [--json]            estado por servicio
   localtrees resolve  [--path DIR] [--json]            proyecto + worktree + URLs
@@ -330,6 +331,8 @@ func cmdUp(args []string) error {
 	addCommon(fs, &c)
 	var services stringList
 	fs.Var(&services, "service", "servicio a levantar (repetible)")
+	// The flag package appends "(default 20)"; do not repeat it here.
+	wait := fs.Int("wait", 20, "segundos a esperar el health")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -343,7 +346,7 @@ func cmdUp(args []string) error {
 		return err
 	}
 
-	inst, err := cl.Up(path, services)
+	inst, err := cl.UpWait(context.Background(), path, services, time.Duration(*wait)*time.Second)
 	if err != nil {
 		return err
 	}
