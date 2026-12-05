@@ -24,7 +24,8 @@ import (
 
 	"localtrees/internal/client"
 	"localtrees/internal/daemon"
-	"localtrees/internal/mcp"
+	"localtrees/internal/proc"
+	"localtrees/internal/router"
 )
 
 const version = "0.2.0-dev"
@@ -72,6 +73,14 @@ func run(args []string) error {
 		return cmdMCP(args[1:])
 	case "mcp-config":
 		return cmdMCPConfig()
+	case "config":
+		return cmdConfig(args[1:])
+	case "service":
+		return cmdService(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
+	case "migrate-volumes":
+		return cmdMigrateVolumes(args[1:])
 	case "ui":
 		return cmdUI(args[1:])
 	case "switch", "sw":
@@ -93,8 +102,9 @@ func run(args []string) error {
 func usage() {
 	fmt.Print(`localtrees — ruteo local por hostname para worktrees en paralelo
 
-  localtrees up       [--path DIR] [--service id]...   levanta el stack del worktree
-  localtrees down     [--path DIR]                     lo baja
+  localtrees up       [--path DIR] [--service id]... [--wait N]
+                                                       levanta el stack del worktree
+  localtrees down     [--path DIR] [--all]             lo baja (--all: todos los worktrees)
   localtrees status   [--path DIR] [--json]            estado por servicio
   localtrees resolve  [--path DIR] [--json]            proyecto + worktree + URLs
   localtrees url      [--path DIR] [--service id]      la URL de esta sesión
@@ -108,7 +118,12 @@ func usage() {
   localtrees bar      [--format plain|waybar|json]     salida para la barra
   localtrees mcp                                       servidor MCP por stdio
   localtrees mcp-config                                snippets para registrar el MCP
-  localtrees serve    [--port 80] [--bind 127.0.0.1]   el daemon
+  localtrees config   [--port N] get port | set port N  puerto del proxy guardado
+  localtrees service  install|uninstall|status         autoarranque de usuario (Linux/macOS)
+  localtrees doctor   [--json]                         chequea config, daemon y entorno
+  localtrees migrate-volumes [--from devstack] [--project ID] [--image alpine:3] [--apply]
+                                                       copia volúmenes del devstack legado
+  localtrees serve    [--port N] [--bind 127.0.0.1]    el daemon
   localtrees version
 
 El dashboard vive en http://localtrees.localhost y no depende de ningún
@@ -116,22 +131,30 @@ entorno de escritorio: es la superficie visual primaria. "bar" es un
 adaptador para waybar/polybar/i3blocks, no un requisito.
 
 Cada worktree se publica como <tag>.<proyecto>.localhost y cada servicio como
-<servicio>.<tag>.<proyecto>.localhost, sin puerto en el medio.
+<servicio>.<tag>.<proyecto>.localhost. El proxy escucha en 127.0.0.1 y en
+[::1], puerto 7080 por defecto; las URLs llevan :7080 salvo que el puerto sea 80.
 `)
 }
 
 // --- shared plumbing ------------------------------------------------------
 
 type common struct {
-	config string
-	port   int
-	path   string
-	json   bool
+	config       string
+	port         int
+	portExplicit bool
+	portResolved bool
+	portSource   string
+	fs           *flag.FlagSet
+	path         string
+	json         bool
 }
 
 func addCommon(fs *flag.FlagSet, c *common) {
+	c.fs = fs
 	fs.StringVar(&c.config, "config", "", "directorio de configs")
-	fs.IntVar(&c.port, "port", 80, "puerto del proxy")
+	// Default 0 keeps the flag package from printing "default 80"; the real
+	// default is resolved from --port, LOCALTREES_PORT and the settings file.
+	fs.IntVar(&c.port, "port", 0, "puerto del proxy (default: 7080 o el configurado)")
 	fs.StringVar(&c.path, "path", "", "ruta dentro del worktree (default: cwd)")
 	fs.BoolVar(&c.json, "json", false, "salida JSON")
 }
@@ -185,10 +208,77 @@ func runtimeDir() string {
 	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
 		return filepath.Join(base, "localtrees")
 	}
-	return filepath.Join(os.TempDir(), "localtrees-"+strconv.Itoa(os.Getuid()))
+	return filepath.Join(os.TempDir(), "localtrees-"+strconv.Itoa(userID()))
 }
 
 func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock") }
+
+// probeSocketTimeout bounds the ownership check on an existing socket. It must
+// stay short: serve is deciding whether a daemon is alive, not doing real work.
+const probeSocketTimeout = 500 * time.Millisecond
+
+// probeDaemon asks an existing socket for the daemon identity. It does not use
+// client.New because that client's timeouts are tuned for real requests; the
+// claim decision must fail fast and never block serve on a silent socket.
+func probeDaemon(sock string) (client.Info, error) {
+	var info client.Info
+	dialer := &net.Dialer{Timeout: probeSocketTimeout}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", sock)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	c := &http.Client{Transport: tr, Timeout: probeSocketTimeout}
+
+	res, err := c.Get("http://unix/api/health")
+	if err != nil {
+		return info, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		return info, fmt.Errorf("health respondió %s", res.Status)
+	}
+	if err := json.NewDecoder(res.Body).Decode(&info); err != nil {
+		return info, err
+	}
+	return info, nil
+}
+
+// claimSocket takes ownership of sock for a new serve. A socket whose daemon
+// still answers belongs to a running process: refuse instead of unlinking it,
+// because deleting a live socket leaves that daemon unreachable. Only a
+// leftover file nobody answers on is stale and can be removed.
+func claimSocket(sock string, probe func(string) (client.Info, error)) error {
+	if _, err := os.Lstat(sock); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	info, err := probe(sock)
+	if err == nil {
+		return fmt.Errorf("ya hay un daemon escuchando en %s (pid %d); usá ese o bajalo antes", sock, info.PID)
+	}
+	if socketStale(err) {
+		if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("no pude limpiar el socket %s: %w", sock, err)
+		}
+		return nil
+	}
+	// A timeout or a malformed answer means something still holds the socket:
+	// it is not stale, so serve must not steal it.
+	return fmt.Errorf("el socket %s no responde pero algo contesta (%v); usá ese daemon o bajalo antes", sock, err)
+}
+
+// socketStale reports whether a failed probe proves the socket file is a
+// leftover. Only a refused connection or a vanished path do; anything else
+// (a timeout, a decode error) means a daemon may still be listening.
+func socketStale(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, os.ErrNotExist)
+}
 
 // ensureDaemon starts `localtrees serve` detached when nobody answers, so every
 // command works on a cold machine without the user managing a background job.
@@ -197,22 +287,39 @@ func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock"
 // same proxy port: one started with DEVDATA_CONFIG=other would otherwise
 // resolve paths against the wrong projects and say nothing.
 func ensureDaemon(c *common) (*client.Client, error) {
+	if _, _, err := c.resolveProxyPort(); err != nil {
+		return nil, err
+	}
+
 	cl := client.New(socketPath())
+	bind := "127.0.0.1"
 	if info, err := cl.Info(); err == nil {
-		if info.Config == c.configDir() && info.Port == c.port {
+		switch decideDaemon(true, info, c.configDir(), c.port, c.portExplicit) {
+		case actionReuse:
+			// Adopt the port the daemon already owns. With no settings file this
+			// is the migration that keeps an existing :80 install on :80.
+			adoptRunningPort(info, c, readSettingsPort, writeSettingsPort)
 			return cl, nil
-		}
-		fmt.Fprintf(os.Stderr, "localtrees: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
-			info.Config, info.Port, c.configDir(), c.port)
-		if info.PID > 0 {
-			_ = syscall.Kill(info.PID, syscall.SIGTERM)
-		}
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := client.New(socketPath()).Info(); err != nil {
-				break
+		case actionRestart:
+			var warning string
+			bind, warning = restartBind(info.Bind)
+			if warning != "" {
+				fmt.Fprintln(os.Stderr, "localtrees: "+warning)
 			}
-			time.Sleep(60 * time.Millisecond)
+			// The old daemon may be listening somewhere else. Preserve its bind
+			// across the restart only when it is loopback.
+			fmt.Fprintf(os.Stderr, "localtrees: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
+				info.Config, info.Port, c.configDir(), c.port)
+			if info.PID > 0 {
+				_ = proc.SignalProcess(info.PID, proc.Term)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := client.New(socketPath()).Info(); err != nil {
+					break
+				}
+				time.Sleep(60 * time.Millisecond)
+			}
 		}
 	}
 
@@ -234,8 +341,8 @@ func ensureDaemon(c *common) (*client.Client, error) {
 		return nil, err
 	}
 
-	cmd := exec.Command(exe, "serve", "--config", c.configDir(), "--port", strconv.Itoa(c.port))
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd := exec.Command(exe, serveArgs(c.configDir(), c.port, bind)...)
+	cmd.SysProcAttr = proc.DetachedAttr()
 	cmd.Stdin = nil
 	cmd.Stdout = f
 	cmd.Stderr = f
@@ -259,6 +366,10 @@ func ensureDaemon(c *common) (*client.Client, error) {
 // --- commands -------------------------------------------------------------
 
 func cmdServe(args []string) error {
+	if err := checkPlatform(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(1)
+	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var c common
 	addCommon(fs, &c)
@@ -270,29 +381,38 @@ func cmdServe(args []string) error {
 	if err := checkBind(*bind, *unsafeBind); err != nil {
 		return err
 	}
+	if _, _, err := c.resolveProxyPort(); err != nil {
+		return err
+	}
 
 	if err := secureDir(runtimeDir()); err != nil {
 		return err
 	}
 	sock := socketPath()
-	_ = os.Remove(sock)
+	if err := checkSocketPath(sock); err != nil {
+		return err
+	}
+	if err := claimSocket(sock, probeDaemon); err != nil {
+		return err
+	}
 
 	d := daemon.New(c.configDir(), c.port, runtimeDir())
+	d.SetBind(*bind)
 	if err := d.Rebuild(); err != nil {
 		return err
 	}
 
-	proxyLn, err := net.Listen("tcp", net.JoinHostPort(*bind, strconv.Itoa(c.port)))
+	defaultBind := *bind == "127.0.0.1" || *bind == "localhost"
+	proxyLns, err := listenProxy(*bind, c.port, defaultBind)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			exe, _ := os.Executable()
-			return fmt.Errorf("no puedo escuchar en :%d.\n  sudo setcap cap_net_bind_service=+ep %s\n  o usá --port 7080", c.port, exe)
+			return fmt.Errorf("no puedo escuchar en :%d; usá el puerto por defecto 7080 (`localtrees config set port 7080`) o habilitá el 80 una vez con sysctl (ver `localtrees config set port 80`)", c.port)
 		}
 		return err
 	}
 	apiLn, err := listenUnix(sock)
 	if err != nil {
-		proxyLn.Close()
+		closeListeners(proxyLns)
 		return fmt.Errorf("socket %s: %w", sock, err)
 	}
 
@@ -304,8 +424,11 @@ func cmdServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 2)
-	go func() { errCh <- proxySrv.Serve(proxyLn) }()
+	errCh := make(chan error, len(proxyLns)+1)
+	for _, ln := range proxyLns {
+		ln := ln
+		go func() { errCh <- proxySrv.Serve(ln) }()
+	}
 	go func() { errCh <- apiSrv.Serve(apiLn) }()
 
 	select {
@@ -331,6 +454,8 @@ func cmdUp(args []string) error {
 	addCommon(fs, &c)
 	var services stringList
 	fs.Var(&services, "service", "servicio a levantar (repetible)")
+	// The flag package appends "(default 20)"; do not repeat it here.
+	wait := fs.Int("wait", 20, "segundos a esperar el health")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -344,7 +469,7 @@ func cmdUp(args []string) error {
 		return err
 	}
 
-	inst, err := cl.Up(path, services)
+	inst, err := cl.UpWait(context.Background(), path, services, time.Duration(*wait)*time.Second)
 	if err != nil {
 		return err
 	}
@@ -356,12 +481,30 @@ func cmdDown(args []string) error {
 	fs := flag.NewFlagSet("down", flag.ExitOnError)
 	var c common
 	addCommon(fs, &c)
+	all := fs.Bool("all", false, "bajar todos los procesos administrados, de todos los worktrees")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pathSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "path" {
+			pathSet = true
+		}
+	})
+	if err := downFlagsConflict(*all, pathSet); err != nil {
 		return err
 	}
 	cl, err := ensureDaemon(&c)
 	if err != nil {
 		return err
+	}
+	if *all {
+		n, err := cl.DownAll()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("localtrees: bajados %d procesos\n", n)
+		return nil
 	}
 	path, err := c.targetPath()
 	if err != nil {
@@ -378,8 +521,29 @@ func cmdDown(args []string) error {
 	return nil
 }
 
+// downFlagsConflict rejects --all and an explicit --path together: --all means
+// every worktree, so silently ignoring a path would be a lie.
+func downFlagsConflict(all, pathSet bool) error {
+	if all && pathSet {
+		return fmt.Errorf("--all y --path son excluyentes: --all baja todos los worktrees")
+	}
+	return nil
+}
+
 func cmdStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	return statusLike("status", args, false)
+}
+
+// cmdResolve is the same view as status plus the declared task ids: it is what
+// the MCP resolve tool returns.
+func cmdResolve(args []string) error {
+	return statusLike("resolve", args, true)
+}
+
+// statusLike resolves the instance and prints it. The --json path uses the
+// compact MCP projection so both surfaces are byte-identical (P2.9).
+func statusLike(name string, args []string, withTasks bool) error {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	var c common
 	addCommon(fs, &c)
 	if err := fs.Parse(args); err != nil {
@@ -398,14 +562,10 @@ func cmdStatus(args []string) error {
 		return err
 	}
 	if c.json {
-		return encode(inst)
+		return printCompact(instanceView(inst, withTasks))
 	}
 	printInstance(inst)
 	return nil
-}
-
-func cmdResolve(args []string) error {
-	return cmdStatus(args)
 }
 
 func cmdURL(args []string) error {
@@ -487,21 +647,44 @@ func cmdRoutes(args []string) error {
 	if err != nil {
 		return err
 	}
+	if c.json {
+		return printRoutesJSON(cl)
+	}
 	routes, err := cl.Routes()
 	if err != nil {
 		return err
-	}
-	if c.json {
-		return encode(routes)
 	}
 	if len(routes) == 0 {
 		fmt.Println("sin rutas vivas: corré `localtrees up` en algún worktree")
 		return nil
 	}
 	for _, r := range routes {
-		fmt.Printf("%-48s -> %s\n", publicURL(r.Host, c.port), r.Target)
+		fmt.Println(routeLine(r, c.port))
 	}
 	return nil
+}
+
+// printRoutesJSON is `routes --json`. It degrades like the MCP: a failing
+// problems call keeps the route table, emits an empty problems array and warns
+// on stderr instead of failing the whole view.
+func printRoutesJSON(cl *client.Client) error {
+	routes, err := cl.Routes()
+	if err != nil {
+		return err
+	}
+	problems, err := cl.Problems()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "localtrees: no pude leer los problemas del daemon (%v); sigo con la tabla de rutas\n", err)
+		problems = []string{}
+	}
+	info, _ := cl.Info()
+	return printCompact(routesEnvelope(routes, problems, info))
+}
+
+// routeLine formats one line of `localtrees routes`. The port belongs to the
+// host, before the path: http://host:7080/api, never http://host/api:7080.
+func routeLine(r router.Route, port int) string {
+	return fmt.Sprintf("%-48s -> %s", publicURL(r.Host, port)+r.Path, r.Target)
 }
 
 func cmdLogs(args []string) error {
@@ -556,6 +739,18 @@ func encode(v any) error {
 	return enc.Encode(v)
 }
 
+// printCompact writes the same compact JSON the MCP returns, newline included.
+// status, resolve and routes --json use it so an agent gets byte-identical
+// output whichever surface it picks (P2.9).
+func printCompact(v any) error {
+	s, err := encodeCompact(v)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(os.Stdout, s)
+	return err
+}
+
 func publicURL(host string, port int) string {
 	if port == 80 {
 		return "http://" + host
@@ -569,205 +764,6 @@ func (s *stringList) String() string { return strings.Join(*s, ",") }
 func (s *stringList) Set(v string) error {
 	*s = append(*s, v)
 	return nil
-}
-
-// --- MCP ------------------------------------------------------------------
-
-func cmdMCP(args []string) error {
-	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	var c common
-	addCommon(fs, &c)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	srv := &mcp.Server{
-		In:      os.Stdin,
-		Out:     os.Stdout,
-		Version: version,
-		Tools:   mcpTools(),
-		Call:    mcpHandler(&c),
-	}
-	return srv.Serve()
-}
-
-// mcpHandler resolves the daemon on every call, not once at startup: if the
-// daemon died or was restarted, the next tool call brings it back instead of
-// leaving the MCP connection broken for the rest of the session.
-func mcpHandler(c *common) func(string, json.RawMessage) (string, error) {
-	return func(name string, raw json.RawMessage) (string, error) {
-		// The guide is static: it must answer even when the daemon cannot
-		// start, otherwise a broken setup cannot be diagnosed from the agent.
-		if name == "localtrees_guide" {
-			return mcp.Guide, nil
-		}
-
-		cl, err := ensureDaemon(c)
-		if err != nil {
-			return "", err
-		}
-
-		var a struct {
-			Path     string   `json:"path"`
-			Service  string   `json:"service"`
-			Services []string `json:"services"`
-			Lines    int      `json:"lines"`
-			ID       string   `json:"id"`
-		}
-		_ = json.Unmarshal(raw, &a)
-
-		path := a.Path
-		if path == "" {
-			wd, err := os.Getwd()
-			if err != nil {
-				return "", err
-			}
-			path = wd
-		}
-
-		switch name {
-		case "localtrees_resolve":
-			inst, err := cl.Resolve(path)
-			if err != nil {
-				return "", err
-			}
-			return encodeCompact(instanceView(inst, true))
-
-		case "localtrees_status":
-			inst, err := cl.Resolve(path)
-			if err != nil {
-				return "", err
-			}
-			return encodeCompact(instanceView(inst, false))
-
-		case "localtrees_url":
-			inst, err := cl.Resolve(path)
-			if err != nil {
-				return "", err
-			}
-			if a.Service == "" {
-				if inst.URL == "" {
-					return "", fmt.Errorf("%s no tiene URL: corré localtrees_up", inst.Project)
-				}
-				return inst.URL, nil
-			}
-			for _, sv := range inst.Services {
-				if sv.ID == a.Service {
-					if sv.URL == "" {
-						return "", fmt.Errorf("%s no está levantado: corré localtrees_up", a.Service)
-					}
-					return sv.URL, nil
-				}
-			}
-			return "", fmt.Errorf("servicio %q no existe", a.Service)
-
-		case "localtrees_up":
-			inst, err := cl.Up(path, a.Services)
-			if err != nil {
-				return "", err
-			}
-			return encodeCompact(instanceView(inst, true))
-
-		case "localtrees_down":
-			notice, err := cl.Down(path)
-			if err != nil {
-				return "", err
-			}
-			if notice != "" {
-				return "bajado. " + notice, nil
-			}
-			return "bajado", nil
-
-		case "localtrees_logs":
-			return cl.Logs(path, a.Service, a.Lines)
-
-		case "localtrees_task":
-			if a.ID == "" {
-				return "", errors.New("falta id de tarea; localtrees_resolve las lista")
-			}
-			res, err := cl.Task(path, a.ID)
-			if err != nil {
-				return "", err
-			}
-			out := res.Output
-			if res.Exit != 0 {
-				out += fmt.Sprintf("\n[exit %d]", res.Exit)
-			}
-			return out, nil
-
-		case "localtrees_routes":
-			routes, err := cl.Routes()
-			if err != nil {
-				return "", err
-			}
-			return encodeCompact(routesView(routes))
-		}
-		return "", fmt.Errorf("tool desconocida: %s", name)
-	}
-}
-
-func mcpTools() []mcp.Tool {
-	pathProp := map[string]any{
-		"type":        "string",
-		"description": "Directorio del worktree (default: cwd de la sesión).",
-	}
-	schema := func(props map[string]any) map[string]any {
-		all := map[string]any{"path": pathProp}
-		for k, v := range props {
-			all[k] = v
-		}
-		return map[string]any{"type": "object", "properties": all}
-	}
-
-	return []mcp.Tool{
-		{
-			Name:        "localtrees_guide",
-			Description: "Guía completa: secuencias, config, errores y límites. No requiere el daemon.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			Name:        "localtrees_resolve",
-			Description: "Proyecto, worktree, servicios y tareas del directorio actual. Usalo antes de arrancar cualquier dev server.",
-			InputSchema: schema(nil),
-		},
-		{
-			Name:        "localtrees_url",
-			Description: "La URL pública del worktree actual. Es lo que se le pasa al usuario: nunca un puerto.",
-			InputSchema: schema(map[string]any{"service": map[string]any{"type": "string", "description": "id (default: el principal)"}}),
-		},
-		{
-			Name:        "localtrees_up",
-			Description: "Levanta el stack del worktree actual y publica sus hostnames. Idempotente.",
-			InputSchema: schema(map[string]any{"services": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids (default: todos)"}}),
-		},
-		{
-			Name:        "localtrees_down",
-			Description: "Baja el stack del worktree actual. Nunca toca procesos ajenos.",
-			InputSchema: schema(nil),
-		},
-		{
-			Name:        "localtrees_status",
-			Description: "Estado por servicio, sin tareas: up, starting, exited, down, external.",
-			InputSchema: schema(nil),
-		},
-		{
-			Name:        "localtrees_logs",
-			Description: "Últimas líneas del log de un servicio. Es el paso siguiente a un exited.",
-			InputSchema: schema(map[string]any{
-				"service": map[string]any{"type": "string", "description": "id del servicio"},
-				"lines":   map[string]any{"type": "integer", "description": "líneas (default 80)"},
-			}),
-		},
-		{
-			Name:        "localtrees_task",
-			Description: "Corre una tarea declarada (seed, migrate) levantando sus dependencias. Devuelve salida y código de salida.",
-			InputSchema: schema(map[string]any{"id": map[string]any{"type": "string", "description": "id de la tarea"}}),
-		},
-		{
-			Name:        "localtrees_routes",
-			Description: "Qué hostnames responden hoy, de todos los proyectos y worktrees.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-	}
 }
 
 func cmdMCPConfig() error {

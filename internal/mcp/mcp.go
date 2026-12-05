@@ -1,17 +1,19 @@
-// Package mcp implements the Model Context Protocol over stdio, which is the
-// one transport every client supports (opencode, Claude Code, Codex, Pi).
+// Package mcp owns the Model Context Protocol surface: the tool contract, the
+// transport and the error envelope. It is transport only — it never talks to
+// the daemon, so the protocol stays testable without a running daemon.
 //
-// The server is transport only: it parses JSON-RPC, lists tools and forwards
-// calls to the injected Call function. It never talks to the daemon directly,
-// so the protocol stays testable without a running daemon.
+// The official go-sdk (github.com/modelcontextprotocol/go-sdk) is imported
+// here and nowhere else: the daemon and the CLI stay on the standard library,
+// and an SDK upgrade can only change the contract in this package.
 package mcp
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // Instructions is the compact agent contract. It travels in the initialize
@@ -26,147 +28,106 @@ var Instructions string
 //go:embed guide.md
 var Guide string
 
-const (
-	defaultProtocol = "2025-06-18"
-	serverName      = "localtrees"
-	serverTitle     = "LocalTrees"
-)
-
-// Tool is one advertised tool.
-type Tool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"inputSchema"`
+// supportedProtocolVersions is pinned explicitly so an SDK upgrade cannot
+// change the negotiated era without a failing test.
+var supportedProtocolVersions = []string{
+	"2026-07-28",
+	"2025-11-25",
+	"2025-06-18",
+	"2025-03-26",
+	"2024-11-05",
 }
 
-// Server speaks MCP over In/Out.
-type Server struct {
-	In      io.Reader
-	Out     io.Writer
-	Version string
-	Tools   []Tool
-	// Call returns the text content of a tool result.
-	Call func(name string, args json.RawMessage) (string, error)
+// SupportedProtocolVersions returns the pinned versions the server accepts.
+func SupportedProtocolVersions() []string {
+	return append([]string(nil), supportedProtocolVersions...)
 }
 
-type request struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
+// NewServer builds the SDK server with the embedded instructions, the pinned
+// protocol versions and every tool from the single contract table.
+func NewServer(version string, h Handler) *sdkmcp.Server {
+	srv := sdkmcp.NewServer(
+		&sdkmcp.Implementation{Name: "localtrees", Title: "LocalTrees", Version: version},
+		&sdkmcp.ServerOptions{
+			Instructions:              Instructions,
+			SupportedProtocolVersions: supportedProtocolVersions,
+		},
+	)
+	srv.AddReceivingMiddleware(codedToolErrors)
+	for _, def := range toolDefs() {
+		d := def
+		sdkmcp.AddTool[map[string]any, any](srv, d.sdkTool(), func(ctx context.Context, _ *sdkmcp.CallToolRequest, args map[string]any) (*sdkmcp.CallToolResult, any, error) {
+			return toCallResult(h(ctx, d.Name, args)), nil, nil
+		})
+	}
+	return srv
 }
 
-type response struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Result  any             `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
-}
-
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-// Serve reads messages until EOF.
-func (s *Server) Serve() error {
-	dec := json.NewDecoder(s.In)
-	enc := json.NewEncoder(s.Out)
-
-	for {
-		var req request
-		if err := dec.Decode(&req); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
+// codedToolErrors keeps schema-validation failures inside our coded envelope.
+// The SDK validates input before the handler and reports a prose isError; an
+// agent that follows instructions.md expects error.code, so we wrap that prose
+// as invalid_arguments. Results that already carry an envelope pass through.
+func codedToolErrors(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+	return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil || method != "tools/call" {
+			return res, err
 		}
-
-		resp, ok := s.handle(req)
-		if !ok {
-			continue // notification: no response, by protocol
+		call, ok := res.(*sdkmcp.CallToolResult)
+		if !ok || !call.IsError {
+			return res, err
 		}
-		if err := enc.Encode(resp); err != nil {
-			return err
+		text, ok := singleText(call)
+		if !ok || isCodedEnvelope(text) {
+			return res, err
 		}
+		return toCallResult(ErrorResult(CodeInvalidArguments, text, &Next{Tool: "localtrees_guide"}, nil)), nil
 	}
 }
 
-func (s *Server) handle(req request) (response, bool) {
-	isNotification := len(req.ID) == 0
-	resp := response{JSONRPC: "2.0", ID: req.ID}
-
-	switch req.Method {
-	case "initialize":
-		var p struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		}
-		_ = json.Unmarshal(req.Params, &p)
-		version := p.ProtocolVersion
-		if version == "" {
-			version = defaultProtocol
-		}
-		resp.Result = map[string]any{
-			"protocolVersion": version,
-			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": serverName, "title": serverTitle, "version": s.Version},
-			"instructions":    Instructions,
-		}
-
-	case "notifications/initialized", "initialized":
-		return response{}, false
-
-	case "ping":
-		resp.Result = map[string]any{}
-
-	case "tools/list":
-		tools := s.Tools
-		if tools == nil {
-			tools = []Tool{}
-		}
-		resp.Result = map[string]any{"tools": tools}
-
-	case "tools/call":
-		var p struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			resp.Error = &rpcError{Code: -32602, Message: "params inválidos: " + err.Error()}
-			break
-		}
-		if p.Arguments == nil {
-			p.Arguments = json.RawMessage("{}")
-		}
-		text, err := s.call(p.Name, p.Arguments)
-		if err != nil {
-			resp.Result = toolResult(err.Error(), true)
-			break
-		}
-		resp.Result = toolResult(text, false)
-
-	default:
-		resp.Error = &rpcError{Code: -32601, Message: "método desconocido: " + req.Method}
+func singleText(res *sdkmcp.CallToolResult) (string, bool) {
+	if len(res.Content) != 1 {
+		return "", false
 	}
-
-	return resp, !isNotification
+	text, ok := res.Content[0].(*sdkmcp.TextContent)
+	if !ok {
+		return "", false
+	}
+	return text.Text, true
 }
 
-func (s *Server) call(name string, args json.RawMessage) (string, error) {
-	for _, t := range s.Tools {
-		if t.Name == name {
-			if s.Call == nil {
-				return "", fmt.Errorf("sin handler para %q", name)
-			}
-			return s.Call(name, args)
-		}
+func isCodedEnvelope(text string) bool {
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
 	}
-	return "", fmt.Errorf("tool desconocida: %q", name)
+	if err := json.Unmarshal([]byte(text), &env); err != nil {
+		return false
+	}
+	return env.Error.Code != ""
 }
 
-func toolResult(text string, isError bool) map[string]any {
-	return map[string]any{
-		"content": []map[string]any{{"type": "text", "text": text}},
-		"isError": isError,
-	}
+// Serve runs the server over the given streams. Production passes os.Stdin and
+// os.Stdout; nothing else may write to stdout.
+func Serve(ctx context.Context, version string, h Handler, in io.Reader, out io.Writer) error {
+	transport := &sdkmcp.IOTransport{Reader: io.NopCloser(in), Writer: nopWriteCloser{out}}
+	return NewServer(version, h).Run(ctx, transport)
 }
+
+func toCallResult(r Result) *sdkmcp.CallToolResult {
+	res := &sdkmcp.CallToolResult{
+		Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: r.Text}},
+		IsError: r.IsError,
+	}
+	if r.Untrusted {
+		res.SetMeta(map[string]any{
+			"provenance": map[string]any{"untrusted_content": true},
+		})
+	}
+	return res
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }

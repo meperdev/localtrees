@@ -1,3 +1,5 @@
+//go:build unix
+
 package supervisor
 
 import (
@@ -5,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -21,7 +25,11 @@ func newManager(t *testing.T) (*Manager, *ports.Allocator, string) {
 	t.Helper()
 	dir := t.TempDir()
 	alloc := ports.New(dir)
-	return New(alloc, filepath.Join(dir, "logs")), alloc, dir
+	m := New(alloc, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
+	// Registered before each test's own cleanups, so it runs after Down/kill but
+	// before t.TempDir removes the directory.
+	t.Cleanup(m.Wait)
+	return m, alloc, dir
 }
 
 func TestUpIsIdempotentAndSubstitutesPort(t *testing.T) {
@@ -327,6 +335,61 @@ func TestListProbesOutsideLockAndInParallel(t *testing.T) {
 	t.Cleanup(func() { _ = m.Down("p//other") })
 }
 
+// Statuses is the targeted counterpart of List: it probes only the requested
+// keys, outside the lock and in parallel. A slow service outside the request is
+// never probed, and the request's own probes do not run one after another.
+func TestStatusesProbesOnlyRequestedKeys(t *testing.T) {
+	m, _, _ := newManager(t)
+	work := t.TempDir()
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Second)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+	var otherHits int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&otherHits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	keys := []string{"p//s0", "p//s1", "p//s2"}
+	for _, k := range keys {
+		if _, err := m.Up(Spec{Key: k, Project: "p", Service: "s", Cmd: "sleep 30", Dir: work, HealthURL: slow.URL}); err != nil {
+			t.Fatalf("Up %s: %v", k, err)
+		}
+	}
+	if _, err := m.Up(Spec{Key: "p//other", Project: "p", Service: "other", Cmd: "sleep 30", Dir: work, HealthURL: other.URL}); err != nil {
+		t.Fatalf("Up other: %v", err)
+	}
+	t.Cleanup(func() { _ = m.DownAll("p//") })
+
+	before := atomic.LoadInt32(&otherHits)
+	start := time.Now()
+	got := m.Statuses(keys)
+	elapsed := time.Since(start)
+
+	if len(got) != len(keys) {
+		t.Fatalf("Statuses returned %d statuses, want %d", len(got), len(keys))
+	}
+	seen := make(map[string]bool, len(got))
+	for _, st := range got {
+		seen[st.Key] = true
+	}
+	for _, k := range keys {
+		if !seen[k] {
+			t.Errorf("Statuses omitted requested key %s", k)
+		}
+	}
+	if atomic.LoadInt32(&otherHits) != before {
+		t.Fatal("Statuses probed a key outside the request")
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("Statuses took %s; probes ran serially", elapsed)
+	}
+}
+
 func TestListIsSortedByKey(t *testing.T) {
 	m, _, _ := newManager(t)
 	work := t.TempDir()
@@ -388,6 +451,119 @@ func TestDownThenUpKeepsTheNewLease(t *testing.T) {
 	}
 }
 
+// A stale exit observation must never free the lease of a newer proc for the
+// same key. Many Down→Up cycles exercise the Wait goroutine racing with the
+// next Up; the check and the Release happen under the key lock.
+func TestDownUpCyclesKeepTheLatestLease(t *testing.T) {
+	m, alloc, _ := newManager(t)
+	work := t.TempDir()
+	spec := Spec{Key: "p//web", Project: "p", Service: "web", Cmd: "sleep 30", Dir: work}
+	t.Cleanup(func() { _ = m.Down(spec.Key) })
+
+	var last Status
+	for i := 0; i < 40; i++ {
+		if err := m.Down(spec.Key); err != nil {
+			t.Fatalf("cycle %d Down: %v", i, err)
+		}
+		st, err := m.Up(spec)
+		if err != nil {
+			t.Fatalf("cycle %d Up: %v", i, err)
+		}
+		last = st
+	}
+
+	// Another key asking for the latest proc's port must move: if a stale
+	// goroutine released that lease, this returns the port.
+	other, err := alloc.Acquire("other", last.Port)
+	if err != nil {
+		t.Fatalf("Acquire other: %v", err)
+	}
+	t.Cleanup(func() { alloc.Release("other") })
+	if other == last.Port {
+		t.Fatalf("port %d of the latest proc was released by a stale goroutine", last.Port)
+	}
+}
+
+// A health URL makes a service ready only for a 2xx or 3xx answer. A 4xx or
+// 5xx means the server is answering but the app is not ready yet.
+func TestHealthyRequires2xxOr3xx(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		want   bool
+	}{
+		{"no content", http.StatusNoContent, true},
+		{"redirect", http.StatusFound, true},
+		{"not found", http.StatusNotFound, false},
+		{"server error", http.StatusInternalServerError, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+			}))
+			defer srv.Close()
+			if got := healthy(srv.URL, 0); got != tt.want {
+				t.Errorf("healthy(%d) = %v, want %v", tt.status, got, tt.want)
+			}
+		})
+	}
+}
+
+// statusOf returns the current state of one key, or "" when it is unknown.
+func statusOf(m *Manager, key string) string {
+	for _, st := range m.List() {
+		if st.Key == key {
+			return st.State
+		}
+	}
+	return ""
+}
+
+// Without a health URL, readiness means the assigned port accepts TCP: a live
+// process that never listens is still starting, not up.
+func TestNoHealthURLMeansPortAccepts(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not on PATH")
+	}
+	m, _, _ := newManager(t)
+	work := t.TempDir()
+
+	dead := Spec{Key: "p//dead", Project: "p", Service: "dead", Cmd: "sleep 30", Dir: work}
+	if _, err := m.Up(dead); err != nil {
+		t.Fatalf("Up dead: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Down(dead.Key) })
+
+	live := Spec{
+		Key:     "p//live",
+		Project: "p",
+		Service: "live",
+		Cmd:     "exec python3 -m http.server $PORT --bind 127.0.0.1",
+		Dir:     work,
+	}
+	if _, err := m.Up(live); err != nil {
+		t.Fatalf("Up live: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Down(live.Key) })
+
+	if got := statusOf(m, dead.Key); got != "starting" {
+		t.Errorf("process without a listener = %q, want starting", got)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if statusOf(m, live.Key) == "up" {
+			if got := statusOf(m, dead.Key); got != "starting" {
+				t.Errorf("process without a listener = %q, want starting", got)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("python http.server never became up")
+}
+
 func TestLogsArePrivate(t *testing.T) {
 	dir := t.TempDir()
 	logDir := filepath.Join(dir, "logs")
@@ -403,7 +579,8 @@ func TestLogsArePrivate(t *testing.T) {
 		t.Fatalf("chmod seed log: %v", err)
 	}
 
-	m := New(ports.New(dir), logDir)
+	m := New(ports.New(dir), logDir, filepath.Join(dir, "procs.json"))
+	t.Cleanup(m.Wait)
 	spec := Spec{
 		Key:     key,
 		Project: "p",

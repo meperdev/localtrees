@@ -61,7 +61,7 @@ func (a *Allocator) Acquire(key string, prefer int) (int, error) {
 		return p, nil
 	}
 
-	p, err := freePortInRange()
+	p, err := a.freePortInRange()
 	if err != nil {
 		return 0, err
 	}
@@ -89,6 +89,20 @@ func (a *Allocator) Lease(key string) (int, bool) {
 	return p, ok
 }
 
+// Adopt records a port as live for an adopted process. It skips the portFree
+// check on purpose: the adopted process is already the one holding the port, so
+// probing would either succeed and tell us nothing or race with the child.
+func (a *Allocator) Adopt(key string, port int) {
+	if port <= 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.leases[key] = port
+	a.used[port] = key
+	a.save()
+}
+
 func (a *Allocator) save() {
 	raw, err := json.MarshalIndent(a.leases, "", "  ")
 	if err != nil {
@@ -109,12 +123,24 @@ func portFree(p int) bool {
 	return true
 }
 
-func freePortInRange() (int, error) {
-	for i := 0; i < 200; i++ {
-		p := minPort + rand.Intn(maxPort-minPort+1)
+// nextPort yields a random candidate in the reserved range. It is a variable so
+// tests can inject a fixed sequence and prove the fallback skips live ports.
+var nextPort = func() int {
+	return minPort + rand.Intn(maxPort-minPort+1)
+}
+
+func (a *Allocator) freePortInRange() (int, error) {
+	const attempts = 200
+	for i := 0; i < attempts; i++ {
+		p := nextPort()
+		// A port live for another key is never free, even if nothing listens
+		// on it yet: handing it out twice breaks routing for both keys.
+		if _, taken := a.used[p]; taken {
+			continue
+		}
 		if portFree(p) {
 			return p, nil
 		}
 	}
-	return 0, fmt.Errorf("no hay puerto libre en %d-%d", minPort, maxPort)
+	return 0, fmt.Errorf("no free port in %d-%d", minPort, maxPort)
 }

@@ -37,7 +37,9 @@ func newTaskDaemon(t *testing.T, tasks ...taskSpec) (*Daemon, string) {
 	if err := os.WriteFile(filepath.Join(cfg, "p.json"), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return New(cfg, 80, t.TempDir()), proj
+	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
+	return d, proj
 }
 
 func readPID(t *testing.T, path string) int {
@@ -58,8 +60,8 @@ func waitGone(t *testing.T, pid int, within time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(within)
 	for {
-		err := syscall.Kill(pid, 0)
-		if errors.Is(err, syscall.ESRCH) {
+		err := signalProcess(pid, syscall.Signal(0))
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrProcessDone) {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -126,7 +128,7 @@ func TestTaskTimeoutKillsTheWholeGroup(t *testing.T) {
 	}
 
 	childPID := readPID(t, filepath.Join(proj, "child.pid"))
-	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+	t.Cleanup(func() { _ = signalProcess(childPID, syscall.SIGKILL) })
 	waitGone(t, childPID, 3*time.Second)
 }
 
@@ -152,7 +154,7 @@ func TestBackgroundChildDoesNotHangTheTask(t *testing.T) {
 	}
 
 	if pid, err := readPIDValue(filepath.Join(proj, "bg.pid")); err == nil {
-		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+		t.Cleanup(func() { _ = signalProcess(pid, syscall.SIGKILL) })
 	}
 }
 
@@ -162,6 +164,16 @@ func readPIDValue(path string) (int, error) {
 		return 0, err
 	}
 	return strconv.Atoi(strings.TrimSpace(string(raw)))
+}
+
+// signalProcess goes through os.Process so this file compiles on every
+// platform; the tests themselves only run on unix.
+func signalProcess(pid int, sig syscall.Signal) error {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	return p.Signal(sig)
 }
 
 func TestRunningTaskReturnsAJobAndCompletesLater(t *testing.T) {

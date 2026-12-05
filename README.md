@@ -7,34 +7,89 @@ el daemon mantiene la tabla de rutas, asigna los puertos y supervisa los
 procesos; la CLI y el MCP son clientes del mismo core.
 
 ```
-http://meperpos.localhost            -> el servicio "open" del worktree base
-http://api.meperpos.localhost        -> el servicio api
-http://fix-login.meperpos.localhost  -> el worktree fix/login
+http://meperpos.localhost:7080            -> el servicio "open" del worktree base
+http://api.meperpos.localhost:7080        -> el servicio api
+http://fix-login.meperpos.localhost:7080  -> el worktree fix/login
+http://meperpos.localhost:7080/api        -> ruta por path al servicio api
 ```
 
 `*.localhost` resuelve a loopback en Chrome, Firefox y Safari sin tocar DNS ni
-`/etc/hosts`. Los puertos son internos: la identidad pública es el hostname.
+`/etc/hosts`. Los puertos internos no son parte de la identidad pública: la URL
+sale siempre de `localtrees_url`.
 
-## Quick start
+## Inicio rápido
 
 ```
-make build          # bin/localtrees
-make cap            # build + setcap (necesario para :80)
-./bin/localtrees up
-./bin/localtrees url
+make build                        # bin/localtrees
+make install PREFIX=$HOME/.local  # opcional; PREFIX default: $HOME/.local
+localtrees doctor
+localtrees up
+localtrees url
 ```
 
-`make cap` no es opcional si querés el puerto 80: cada `go build` pierde la
-capability. Si no querés el cap, usá `--port 7080`.
+`doctor` verifica el entorno sin arrancar el daemon. Sin `--path`, todo se
+resuelve por el cwd: el worktree donde está parado el agente es el worktree que
+se levanta.
 
-Sin `--path`, todo se resuelve por el cwd: el worktree donde está parado el
-agente es el worktree que se levanta.
+## Puerto
+
+El proxy escucha en `127.0.0.1` y en `[::1]`, puerto **7080** por defecto, sin
+privilegios y sin `sudo`. La precedencia es:
+
+```
+--port  >  LOCALTREES_PORT  >  ~/.local/state/localtrees/settings.json  >  7080
+```
+
+```
+localtrees config get port
+localtrees config set port 80
+```
+
+El puerto 80 es opt-in. En Linux se habilita una sola vez con:
+
+```
+sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
+```
+
+Para que sobreviva al reinicio, agrega esa línea en
+`/etc/sysctl.d/90-localtrees.conf`. LocalTrees nunca ejecuta `sudo`: `doctor`
+solo imprime el comando exacto. `setcap` es una alternativa que se pierde en
+cada `go build`; no es el camino recomendado.
+
+## Autoarranque
+
+```
+localtrees service install     # systemd user en Linux, LaunchAgent en macOS
+localtrees service status      # presencia de archivo + systemctl en Linux
+localtrees service uninstall
+```
+
+Sin `--now`, el comando imprime las líneas de `systemctl` o `launchctl` y deja
+la decisión en tus manos. Con `--now`, las ejecuta. `uninstall` deshabilita
+antes de borrar el archivo, e informa explícitamente si el autoarranque no
+estaba instalado.
+
+## Doctor
+
+```
+localtrees doctor          # una línea por chequeo: ✓ ok, ! advertencia, ✗ falla
+localtrees doctor --json   # el mismo informe como array
+```
+
+Revisa el directorio de config y sus problemas, el runtime y el largo del
+socket, la identidad del daemon (pid, puerto, bind, arranque y listener IPv6),
+el puerto resuelto y su origen, la resolución de `*.localhost`, la presencia de
+docker, la plataforma (incluida la detección de WSL2) y la presencia del archivo
+de autoarranque. Sale con código 1 si algún chequeo falla. Nunca arranca ni
+reinicia el daemon.
 
 ## MCP
 
 El MCP es la interfaz principal para agentes. Transporte stdio, JSON-RPC 2.0,
 sin red ni autenticación: funciona igual en OpenCode, Claude Code, Codex y Pi.
-`localtrees mcp-config` imprime el snippet con la ruta absoluta del binario.
+El contrato está en inglés, los errores llevan un código estable y un `next`, y
+las tareas largas devuelven un `job` para consultar. `localtrees mcp-config`
+imprime el snippet con la ruta absoluta del binario.
 
 ```json
 {
@@ -48,10 +103,6 @@ sin red ni autenticación: funciona igual en OpenCode, Claude Code, Codex y Pi.
 }
 ```
 
-El `initialize` incluye el contrato corto (`instructions`) y el server se
-identifica como `localtrees` / `LocalTrees`. `localtrees_guide` sirve la guía
-completa sin necesitar el daemon.
-
 | Tool | Para qué |
 | --- | --- |
 | `localtrees_guide` | Guía operativa completa: secuencias, config, errores y límites. |
@@ -59,10 +110,10 @@ completa sin necesitar el daemon.
 | `localtrees_up` | Levanta el stack y publica sus hostnames. Idempotente. |
 | `localtrees_down` | Baja el stack sin tocar procesos ajenos. |
 | `localtrees_status` | Estado por servicio: `up`, `starting`, `exited`, `down`, `external`. |
-| `localtrees_logs` | Últimas líneas del log de un servicio. |
+| `localtrees_logs` | Últimas líneas del log de un servicio, acotado por `max_bytes`. |
 | `localtrees_url` | La URL pública del worktree o de un servicio. |
-| `localtrees_task` | Corre una tarea declarada levantando sus `needs`. |
-| `localtrees_routes` | Todos los hostnames que responden hoy. |
+| `localtrees_task` | Corre una tarea declarada levantando sus `needs`; si sigue viva, devuelve un `job`. |
+| `localtrees_routes` | Todos los hostnames que responden hoy, los problemas de config y la identidad del daemon. |
 
 ## CLI
 
@@ -74,14 +125,27 @@ localtrees status             # estado por servicio
 localtrees routes             # todas las rutas vivas
 localtrees logs --service api
 localtrees down
+localtrees config get port
+localtrees service install
+localtrees doctor
 ```
+
+`routes` muestra el host y el path juntos, con el puerto antes del path:
+
+```
+http://api.meperpos.localhost:7080            -> http://127.0.0.1:3004
+http://meperpos.localhost:7080/api            -> http://127.0.0.1:3004
+```
+
+`status`, `resolve` y `routes` aceptan `--json` y emiten la misma proyección
+que el MCP.
 
 ## Dashboard
 
 El panel vive en el propio daemon:
 
 ```
-http://localtrees.localhost
+http://localtrees.localhost:7080
 ```
 
 Lista cada proyecto, cada worktree y cada servicio con su hostname, y permite
@@ -96,7 +160,7 @@ localtrees bar --format waybar          # adaptador para tu barra
 ```
 
 `switch` usa `fzf` si está; si no, lista numerada por stdin. `bar` emite
-`plain`, `waybar` o `json`: el core no sabe qué barra tenés.
+`plain`, `waybar` o `json`: el core no sabe qué barra tienes.
 
 ## Config
 
@@ -116,7 +180,8 @@ directorio.
     { "id": "api", "dir": "backend", "cmd": "npm run start:dev -- --port {port}",
       "port": 3004, "health": "http://localhost:{port}/api/health" },
     { "id": "web", "dir": "frontend", "cmd": "npm run dev -- --port {port}",
-      "port": 3003, "open": true }
+      "port": 3003, "open": true,
+      "routes": [{ "path": "/api", "service": "api" }] }
   ],
   "tasks": [
     { "id": "seed", "label": "Seed", "dir": "backend",
@@ -125,6 +190,11 @@ directorio.
 }
 ```
 
+Las rutas por path se resuelven por el prefijo más largo y llegan al servicio
+sin reescribir el path; `strip_prefix: true` lo recorta cuando el backend no lo
+espera. Así un frontend que compila `NEXT_PUBLIC_API_URL=/api` pasa por el
+mismo origen y por el proxy.
+
 ## Docker
 
 Los servicios con `compose` se levantan como un proyecto compose aislado
@@ -132,13 +202,17 @@ Los servicios con `compose` se levantan como un proyecto compose aislado
 LocalTrees y con volúmenes y redes propios. Dos proyectos no comparten nada por
 accidente.
 
+Los puertos publicados se atan a `127.0.0.1` a propósito: una base de datos de
+desarrollo no queda expuesta a la LAN. Para exponerla, declara una IP de host
+explícita en el compose.
+
 La base de datos es **del proyecto, no del worktree**: dos worktrees comparten
 la misma. `down` en un worktree no la baja si otro la está usando, y siempre
 conserva el volumen: `down` apaga, no borra datos.
 
-Si el socket de docker no te deja, LocalTrees usa `sudo -n docker` y nunca abre
-un diálogo: un daemon sin terminal no puede pedir contraseña. Si tampoco hay
-`sudo -n`, lo dice en vez de colgarse.
+En Linux, si el socket de docker no deja, LocalTrees usa `sudo -n docker` y
+nunca abre un diálogo: un daemon sin terminal no puede pedir contraseña. Si
+tampoco hay `sudo -n`, lo dice en vez de colgarse. En macOS no usa `sudo`.
 
 ## Tareas
 
@@ -149,9 +223,21 @@ localtrees task seed         # corre, levantando sus needs
 
 `needs` se levanta antes (procesos o docker). El comando corre con `bash -lc`
 en el directorio del worktree y el código de salida se propaga, así que
-`localtrees task migrate || exit` funciona como esperás. Las tareas
-interactivas (por ejemplo `prisma migrate dev`) no funcionan sin TTY: usá el
+`localtrees task migrate || exit` funciona como esperas. Las tareas
+interactivas (por ejemplo `prisma migrate dev`) no funcionan sin TTY: usa el
 comando no interactivo equivalente.
+
+## Plataformas
+
+- **Linux:** soportado. Procesos por grupo, socket unix y autoarranque systemd
+  de usuario.
+- **macOS:** el binario compila (`GOOS=darwin`) y el socket vive en `$TMPDIR`.
+  El soporte nativo está en progreso: la adopción de procesos tras un reinicio
+  necesita una fuente de start time en macOS.
+- **Windows:** solo a través de **WSL2**. El proxy corre dentro de Linux y el
+  reenvío de `localhost` de WSL lleva el tráfico de los navegadores de Windows.
+  Chrome, Edge y Firefox resuelven `*.localhost` por su cuenta; el puerto debe
+  estar libre del lado de Windows. Windows nativo queda fuera de alcance.
 
 ## Independencia de Omarchy
 
@@ -163,37 +249,33 @@ ninguna.
 
 ## Migración desde `devstack`
 
-- El CLI bash `devstack` en `~/.local/bin/devstack` queda intacto. LocalTrees es
-  otro binario (`localtrees`), así que ya no compiten por el mismo nombre.
+- El CLI bash `devstack` en `~/.local/bin/devstack` queda intacto. LocalTrees
+  es otro binario (`localtrees`), así que ya no compiten por el mismo nombre.
 - Config: si `~/.config/localtrees` no existe, se lee `~/.config/devstack` sin
-  migrar ni reescribir. Cuando quieras, copiá los JSON al directorio nuevo.
+  migrar ni reescribir. Cuando quieras, copia los JSON al directorio nuevo.
 - Docker: el prefijo compose cambió a `localtrees-<proyecto>`. Los volúmenes
-  `devstack-*` quedan intactos pero no se reutilizan; si necesitás esos datos,
-  exportalos/importalos o mantené el stack viejo.
-- MCP: el server y las tools ahora son `localtrees_*`; actualizá el snippet.
+  `devstack-*` quedan intactos pero no se reutilizan; `migrate-volumes` los
+  copia a los nombres nuevos (ver abajo).
+- MCP: el servidor y las tools son `localtrees_*`; actualiza el snippet.
 
-## Corrida real (MeperPOS)
+### Migrar volúmenes de devstack
 
-Validado con el stack completo: `db`, `api` y `web` arriba, `/api/health`
-respondiendo `{"status":"ok","database":"connected"}` a través del proxy, Next
-sirviendo `<title>MeperPOS</title>`, MCP devolviendo
-`http://meperpos.localhost` y `localtrees task seed` corriendo con su
-`needs: db`.
+```
+localtrees migrate-volumes --from devstack            # simulación, es el default
+localtrees migrate-volumes --from devstack --apply    # copia
+```
 
-Tres cosas que aparecieron y **son del proyecto, no de LocalTrees**:
-
-1. **Puertos desalineados.** `backend/.env.development` usa la DB en :5432 y
-   `PORT=3001`; la config declara :5434 y :3004. Con esa config la API apunta a
-   una base que no está, o a la de otro proyecto.
-2. **URL absoluta en el frontend.** `NEXT_PUBLIC_API_URL="http://localhost:3001/api"`
-   queda compilada en el bundle. Con worktrees, todas las sesiones llaman al
-   mismo puerto y el ruteo por hostname no puede arreglarlo: el navegador va
-   directo, sin pasar por el proxy.
-3. **`migrate` es interactivo.** La tarea usa `prisma migrate dev`, que pide
-   confirmación; desde MCP (sin TTY) no puede.
-
-El arreglo correcto para (2) es ruteo por path (`/api` en el host del proyecto)
-más `NEXT_PUBLIC_API_URL=/api`. Es la próxima pieza del router, no del proyecto.
+La simulación lista cada volumen legado, su nombre nuevo y los comandos exactos
+que correría `--apply`. La copia crea el volumen destino y lo llena con
+`cp -a`, montando el origen como `:ro`: **el origen nunca se borra ni se
+modifica**, y un destino que ya existe se omite. Si una copia falla, se borra el
+destino que esa corrida acababa de crear (nunca uno previo): reintentar vuelve a
+planear el par. Si ese borrado también falla, el error dice el `docker volume rm`
+exacto para limpiarlo. `--apply` se niega a empezar si algún contenedor usa el
+origen o el destino, **aunque esté detenido**, así que bajá antes los stacks
+(`localtrees down --all` y el `docker compose down` del proyecto viejo).
+`--project ID` limita la migración a un proyecto y `--image` elige la imagen
+efímera (default `alpine:3`). Es solo CLI, nunca se expone por MCP.
 
 ## Estado
 
@@ -201,31 +283,28 @@ más `NEXT_PUBLIC_API_URL=/api`. Es la próxima pieza del router, no del proyect
 - [x] Lectura compatible de la config existente (canónica + fallback legacy)
 - [x] Resolución de worktree por cwd (`git worktree list` + branch)
 - [x] Allocator de puertos con leases persistentes
-- [x] Supervisor de procesos por grupo
+- [x] Supervisor de procesos por grupo y adopción tras reinicio
 - [x] Daemon con API JSON sobre socket unix
-- [x] CLI (`up`, `down`, `open`, `url`, `status`, `routes`, `logs`, `tasks`)
-- [x] MCP stdio con contrato de `initialize` y guía estática
+- [x] CLI (`up`, `down`, `open`, `url`, `status`, `routes`, `logs`, `tasks`, `doctor`)
+- [x] MCP stdio con contrato en inglés, errores codificados y jobs
 - [x] Dashboard embebido en `localtrees.localhost` con marca propia
 - [x] `switch` con fzf y fallback numerado
 - [x] `bar` como adaptador (plain/waybar/json)
-- [x] Servicios docker con compose aislado por proyecto
-- [x] Tareas declaradas con `needs` y código de salida
+- [x] Servicios docker con compose aislado y puertos en `127.0.0.1`
+- [x] Migración de volúmenes `devstack-*` (`migrate-volumes`)
+- [x] Tareas declaradas con `needs`, jobs y código de salida
+- [x] Rutas por path (`/api` en el host del proyecto)
+- [x] Autoarranque de usuario (systemd / LaunchAgent), `make install` y `doctor`
+- [x] Puerto 7080 por defecto, settings persistidos y listener `[::1]`
 - [x] Corrida real de MeperPOS
 - [x] Identidad LocalTrees y separación del plugin de Omarchy
 
-## Pendiente (handoff)
+### Pendiente
 
-1. **Huérfanos**: si el daemon muere, los procesos hijos sobreviven y el próximo
-   daemon no los conoce (no hay pidfiles persistidos).
-2. **Health en `up`**: devuelve `starting` sin esperar; un `up && curl` puede
-   fallar.
-3. **Autostart**: no hay unit de systemd; el daemon no sobrevive el reboot.
-4. **Plataforma**: solo Linux (`setcap`, `SysProcAttr`).
-5. **Ruteo por path**: falta `/api` en el host del proyecto para el frontend.
-6. **Volúmenes docker**: los `devstack-*` no se reutilizan automáticamente con
-   el prefijo `localtrees-*`; migración manual.
-7. **Install**: no hay `make install`; el binario se instala a mano y no
-   reemplaza al `devstack` bash.
+1. **macOS nativo:** la adopción tras un reinicio necesita una fuente de start
+   time en macOS; hoy el binario compila y corre, pero no adopta hijos.
 
-Detalle y evidencia: `odd/tasks/localtrees-rebrand.md` y el histórico
-`odd/tasks/core-router.md`.
+El hardening U1–U11 (locks y generación, auth de mutaciones, jobs, validación
+de config, contrato MCP, adopción, health con wait, docker con timeouts, rutas
+por path, autoarranque/plataformas y puerto 7080) está resuelto en esta rama.
+Detalle y evidencia: `odd/tasks/localtrees-review-plan.md`.

@@ -216,3 +216,95 @@ func TestDuplicateHostRejected(t *testing.T) {
 		t.Fatal("expected an error for the duplicated host")
 	}
 }
+
+func TestDuplicateHostPathRejected(t *testing.T) {
+	_, err := NewTable([]Route{
+		{Host: "dup.demo.localhost", Path: "/api", Target: "http://127.0.0.1:1"},
+		{Host: "dup.demo.localhost", Path: "/api", Target: "http://127.0.0.1:2"},
+	})
+	if err == nil {
+		t.Fatal("expected an error for the duplicated host+path")
+	}
+}
+
+func namedBackend(t *testing.T, name string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Backend", name)
+		w.Header().Set("X-Saw-Path", r.URL.Path)
+		w.Header().Set("X-Saw-Prefix", r.Header.Get("X-Forwarded-Prefix"))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func proxyGet(t *testing.T, proxyURL, host, path string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, proxyURL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request %s: %v", path, err)
+	}
+	t.Cleanup(func() { res.Body.Close() })
+	return res
+}
+
+// The longest matching prefix wins, and a prefix only matches on a segment
+// boundary: /apix is not /api.
+func TestPathRouteLongestPrefixWins(t *testing.T) {
+	host := namedBackend(t, "host")
+	api := namedBackend(t, "api")
+	v2 := namedBackend(t, "v2")
+
+	table := mustTable(t, []Route{
+		{Host: "app.demo.localhost", Target: host.URL},
+		{Host: "app.demo.localhost", Path: "/api", Target: api.URL},
+		{Host: "app.demo.localhost", Path: "/api/v2", Target: v2.URL},
+	})
+	proxy := httptest.NewServer(table.Handler())
+	defer proxy.Close()
+
+	cases := []struct{ name, path, backend string }{
+		{"longest", "/api/v2/users", "v2"},
+		{"exact nested", "/api/v2", "v2"},
+		{"shorter", "/api/users", "api"},
+		{"exact", "/api", "api"},
+		{"boundary", "/apix", "host"},
+		{"default", "/", "host"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := proxyGet(t, proxy.URL, "app.demo.localhost", tc.path)
+			if got := res.Header.Get("X-Backend"); got != tc.backend {
+				t.Fatalf("%s -> %q, want %q", tc.path, got, tc.backend)
+			}
+		})
+	}
+}
+
+func TestPathRouteStripPrefixAndForwardedPrefix(t *testing.T) {
+	backend := namedBackend(t, "api")
+	table := mustTable(t, []Route{
+		{Host: "app.demo.localhost", Target: namedBackend(t, "host").URL},
+		{Host: "app.demo.localhost", Path: "/api", Target: backend.URL, StripPrefix: true},
+	})
+	proxy := httptest.NewServer(table.Handler())
+	defer proxy.Close()
+
+	res := proxyGet(t, proxy.URL, "app.demo.localhost", "/api/users")
+	if got := res.Header.Get("X-Saw-Path"); got != "/users" {
+		t.Errorf("rewritten path = %q, want /users", got)
+	}
+	if got := res.Header.Get("X-Saw-Prefix"); got != "/api" {
+		t.Errorf("X-Forwarded-Prefix = %q, want /api", got)
+	}
+
+	res = proxyGet(t, proxy.URL, "app.demo.localhost", "/api")
+	if got := res.Header.Get("X-Saw-Path"); got != "/" {
+		t.Errorf("stripped to empty path = %q, want /", got)
+	}
+}

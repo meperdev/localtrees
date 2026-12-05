@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"localtrees/internal/client"
 	"localtrees/internal/daemon"
 	"localtrees/internal/router"
 )
@@ -64,6 +65,28 @@ func TestInstanceViewDropsNoise(t *testing.T) {
 	}
 }
 
+// The retry hint only appears when the daemon set it.
+func TestInstanceViewCarriesRetryAfter(t *testing.T) {
+	inst := sample()
+	inst.RetryAfterMS = 2000
+	raw, err := json.Marshal(instanceView(inst, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"retry_after_ms":2000`) {
+		t.Errorf("projection lost retry_after_ms: %s", raw)
+	}
+
+	inst.RetryAfterMS = 0
+	raw, err = json.Marshal(instanceView(inst, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "retry_after_ms") {
+		t.Errorf("projection carries an empty retry_after_ms: %s", raw)
+	}
+}
+
 func TestStatusViewOmitsTasks(t *testing.T) {
 	got := instanceView(sample(), false)
 	if got.Tasks != nil {
@@ -90,5 +113,52 @@ func TestProjectionIsMuchSmallerThanTheDaemonStruct(t *testing.T) {
 	lean, _ := encodeCompact(instanceView(sample(), true))
 	if len(lean) >= len(full)/2 {
 		t.Fatalf("projection not small enough: %d vs %d", len(lean), len(full))
+	}
+}
+
+// A path route keeps its path; the host default omits the field entirely.
+func TestRoutesViewCarriesPathOnlyWhenSet(t *testing.T) {
+	got := routesView([]router.Route{
+		{Host: "web.acme.localhost", Project: "acme", Service: "web"},
+		{Host: "web.acme.localhost", Path: "/api", Project: "acme", Service: "api"},
+	})
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(raw), `"path"`) != 1 {
+		t.Fatalf("path appears %d times, want once: %s", strings.Count(string(raw), `"path"`), raw)
+	}
+	if !strings.Contains(string(raw), `"path":"/api"`) {
+		t.Fatalf("route view lost the path: %s", raw)
+	}
+}
+
+// The routes envelope is the global view, so it carries the daemon identity an
+// agent needs to notice that URLs belong to an older daemon.
+func TestDaemonViewCarriesIdentity(t *testing.T) {
+	raw, err := json.Marshal(daemonView(client.Info{
+		PID:       4321,
+		Port:      7080,
+		StartedAt: "2026-12-04T10:00:00Z",
+	}))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got["pid"] != float64(4321) {
+		t.Errorf("pid = %v, want 4321", got["pid"])
+	}
+	if got["port"] != float64(7080) {
+		t.Errorf("port = %v, want 7080", got["port"])
+	}
+	if got["started_at"] != "2026-12-04T10:00:00Z" {
+		t.Errorf("started_at = %v, want the RFC3339 start time", got["started_at"])
+	}
+	if len(got) != 3 {
+		t.Errorf("daemon view has %d keys, want exactly pid, port, started_at: %s", len(got), raw)
 	}
 }
