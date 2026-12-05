@@ -303,6 +303,24 @@ func TestErrorResultRoundTrips(t *testing.T) {
 	}
 }
 
+// The proxy listens on both loopback stacks on port 7080 by default; the
+// contract must say so, because a URL without the port only works on :80.
+func TestInstructionsDescribeProxyPort(t *testing.T) {
+	for _, want := range []string{"7080", "127.0.0.1", "::1", "Host"} {
+		if !strings.Contains(Instructions, want) {
+			t.Errorf("instructions do not mention %q", want)
+		}
+	}
+}
+
+func TestGuideDescribesProxyPort(t *testing.T) {
+	for _, want := range []string{"7080", "127.0.0.1", "::1"} {
+		if !strings.Contains(Guide, want) {
+			t.Errorf("guide does not mention %q", want)
+		}
+	}
+}
+
 func TestUntrustedResultCarriesProvenance(t *testing.T) {
 	cs := newTestSession(t, func(context.Context, string, map[string]any) Result {
 		return Result{Text: "program output", Untrusted: true}

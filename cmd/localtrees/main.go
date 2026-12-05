@@ -11,7 +11,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -71,6 +70,8 @@ func run(args []string) error {
 		return cmdMCP(args[1:])
 	case "mcp-config":
 		return cmdMCPConfig()
+	case "config":
+		return cmdConfig(args[1:])
 	case "ui":
 		return cmdUI(args[1:])
 	case "switch", "sw":
@@ -108,7 +109,8 @@ func usage() {
   localtrees bar      [--format plain|waybar|json]     salida para la barra
   localtrees mcp                                       servidor MCP por stdio
   localtrees mcp-config                                snippets para registrar el MCP
-  localtrees serve    [--port 80] [--bind 127.0.0.1]   el daemon
+  localtrees config   get port | set port N            puerto del proxy guardado
+  localtrees serve    [--port N] [--bind 127.0.0.1]    el daemon
   localtrees version
 
 El dashboard vive en http://localtrees.localhost y no depende de ningún
@@ -116,22 +118,29 @@ entorno de escritorio: es la superficie visual primaria. "bar" es un
 adaptador para waybar/polybar/i3blocks, no un requisito.
 
 Cada worktree se publica como <tag>.<proyecto>.localhost y cada servicio como
-<servicio>.<tag>.<proyecto>.localhost, sin puerto en el medio.
+<servicio>.<tag>.<proyecto>.localhost. El proxy escucha en 127.0.0.1 y en
+[::1], puerto 7080 por defecto; las URLs llevan :7080 salvo que el puerto sea 80.
 `)
 }
 
 // --- shared plumbing ------------------------------------------------------
 
 type common struct {
-	config string
-	port   int
-	path   string
-	json   bool
+	config       string
+	port         int
+	portExplicit bool
+	portResolved bool
+	fs           *flag.FlagSet
+	path         string
+	json         bool
 }
 
 func addCommon(fs *flag.FlagSet, c *common) {
+	c.fs = fs
 	fs.StringVar(&c.config, "config", "", "directorio de configs")
-	fs.IntVar(&c.port, "port", 80, "puerto del proxy")
+	// Default 0 keeps the flag package from printing "default 80"; the real
+	// default is resolved from --port, LOCALTREES_PORT and the settings file.
+	fs.IntVar(&c.port, "port", 0, "puerto del proxy (default: 7080 o el configurado)")
 	fs.StringVar(&c.path, "path", "", "ruta dentro del worktree (default: cwd)")
 	fs.BoolVar(&c.json, "json", false, "salida JSON")
 }
@@ -197,28 +206,44 @@ func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock"
 // same proxy port: one started with DEVDATA_CONFIG=other would otherwise
 // resolve paths against the wrong projects and say nothing.
 func ensureDaemon(c *common) (*client.Client, error) {
+	c.resolveProxyPort()
+
 	cl := client.New(socketPath())
 	bind := "127.0.0.1"
 	if info, err := cl.Info(); err == nil {
-		if info.Config == c.configDir() && info.Port == c.port {
-			return cl, nil
-		}
-		// The old daemon may be listening somewhere else. Preserve its bind
-		// across the restart instead of silently falling back to loopback.
-		if info.Bind != "" {
-			bind = info.Bind
-		}
-		fmt.Fprintf(os.Stderr, "localtrees: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
-			info.Config, info.Port, c.configDir(), c.port)
-		if info.PID > 0 {
-			_ = syscall.Kill(info.PID, syscall.SIGTERM)
-		}
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := client.New(socketPath()).Info(); err != nil {
-				break
+		switch decideDaemon(true, info, c.configDir(), c.port, c.portExplicit) {
+		case actionReuse:
+			// Adopt the port the daemon already owns. With no settings file this
+			// is the migration that keeps an existing :80 install on :80.
+			if !c.portExplicit && info.Port > 0 && info.Port != c.port {
+				c.port = info.Port
+				if _, ok := readSettingsPort(); !ok {
+					if err := writeSettingsPort(info.Port); err != nil {
+						fmt.Fprintf(os.Stderr, "localtrees: no pude guardar el puerto %d: %v\n", info.Port, err)
+					}
+				}
 			}
-			time.Sleep(60 * time.Millisecond)
+			return cl, nil
+		case actionRestart:
+			var warning string
+			bind, warning = restartBind(info.Bind)
+			if warning != "" {
+				fmt.Fprintln(os.Stderr, "localtrees: "+warning)
+			}
+			// The old daemon may be listening somewhere else. Preserve its bind
+			// across the restart only when it is loopback.
+			fmt.Fprintf(os.Stderr, "localtrees: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
+				info.Config, info.Port, c.configDir(), c.port)
+			if info.PID > 0 {
+				_ = syscall.Kill(info.PID, syscall.SIGTERM)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := client.New(socketPath()).Info(); err != nil {
+					break
+				}
+				time.Sleep(60 * time.Millisecond)
+			}
 		}
 	}
 
@@ -276,6 +301,7 @@ func cmdServe(args []string) error {
 	if err := checkBind(*bind, *unsafeBind); err != nil {
 		return err
 	}
+	c.resolveProxyPort()
 
 	if err := secureDir(runtimeDir()); err != nil {
 		return err
@@ -289,17 +315,17 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	proxyLn, err := net.Listen("tcp", net.JoinHostPort(*bind, strconv.Itoa(c.port)))
+	defaultBind := *bind == "127.0.0.1" || *bind == "localhost"
+	proxyLns, err := listenProxy(*bind, c.port, defaultBind)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			exe, _ := os.Executable()
-			return fmt.Errorf("no puedo escuchar en :%d.\n  sudo setcap cap_net_bind_service=+ep %s\n  o usá --port 7080", c.port, exe)
+			return fmt.Errorf("no puedo escuchar en :%d; usá el puerto por defecto 7080 (`localtrees config set port 7080`) o habilitá el 80 una vez con sysctl (ver `localtrees config set port 80`)", c.port)
 		}
 		return err
 	}
 	apiLn, err := listenUnix(sock)
 	if err != nil {
-		proxyLn.Close()
+		closeListeners(proxyLns)
 		return fmt.Errorf("socket %s: %w", sock, err)
 	}
 
@@ -311,8 +337,11 @@ func cmdServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, 2)
-	go func() { errCh <- proxySrv.Serve(proxyLn) }()
+	errCh := make(chan error, len(proxyLns)+1)
+	for _, ln := range proxyLns {
+		ln := ln
+		go func() { errCh <- proxySrv.Serve(ln) }()
+	}
 	go func() { errCh <- apiSrv.Serve(apiLn) }()
 
 	select {

@@ -5,14 +5,17 @@ Long form of the contract, all through the MCP tools.
 ## Model
 
 ```
-http://<project>.localhost                     base worktree
-http://<tag>.<project>.localhost               worktree on a branch
-http://<service>.<tag>.<project>.localhost     one service
+http://<project>.localhost:7080                     base worktree
+http://<tag>.<project>.localhost:7080               worktree on a branch
+http://<service>.<tag>.<project>.localhost:7080     one service
 ```
 
 The tag comes from the branch: `fix/login` becomes `fix-login`. The project
 comes from the config `dir`, and the worktree from `git worktree list`. Two
 checkouts of the same repo coexist without anyone choosing ports.
+
+The proxy listens on `127.0.0.1` and `::1` on port 7080 by default, and the
+URLs `localtrees_url` returns include the port unless it is 80.
 
 A free configured port is respected; a port taken by another worktree moves
 that worktree to a free one. A foreign process is never killed.
@@ -23,8 +26,8 @@ that worktree to a free one. A foreign process is never killed.
 
 ```
 localtrees_resolve -> {"project":"meperpos","services":[{"id":"api","state":"down"}],"tasks":["seed"]}
-localtrees_up      -> {"project":"meperpos","url":"http://meperpos.localhost","services":[{"id":"api","state":"up"}]}
-localtrees_url     -> "http://meperpos.localhost"
+localtrees_up      -> {"project":"meperpos","url":"http://meperpos.localhost:7080","services":[{"id":"api","state":"up"}]}
+localtrees_url     -> "http://meperpos.localhost:7080"
 ```
 
 `localtrees_up` waits up to `wait` seconds (default 20, max 55) for each
@@ -136,8 +139,8 @@ There is no tool to declare projects: edit the JSON.
 - Processes and hostnames are isolated per worktree; data is per project, so
   worktrees share the database.
 - `down` never deletes volumes; data survives.
-- One daemon per machine owns the proxy port.
+- One daemon per machine owns the proxy port (7080 by default).
 - Linux is supported. macOS builds and native support is in progress. Windows
   is supported only through WSL2 (in progress).
-- The dashboard (`http://localtrees.localhost`) is for humans; the agent does
-  not need it.
+- The dashboard (`http://localtrees.localhost:7080`) is for humans; the agent
+  does not need it.

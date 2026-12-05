@@ -1,23 +1,24 @@
 # LocalTrees agent contract
 
-Controls local dev servers. Each worktree has a stable hostname; ports are
-internal.
+Controls local dev servers. Each worktree has a stable hostname; backend ports
+are internal. The proxy listens on 127.0.0.1 and ::1, port 7080 by default;
+URLs include the proxy port unless it is 80.
 
 ## When to use it
 
-- The user asks to start, open, see or stop the local stack.
-- The user asks which URL their worktree has.
-- Something does not respond and needs diagnosis.
-- A declared task must run (seed, migrate, studio).
+- The user asks to start, open or stop the stack.
+- The user asks for the worktree URL.
+- Something does not respond.
+- A task must run (seed, migrate).
 
 ## When NOT to use it
 
 - Editing code, tests or installs: it is not a runner.
-- A throwaway server outside a declared project.
+- A throwaway server outside a project.
 
 ## Correct sequence (3 calls)
 
-1. `localtrees_resolve` — state and task ids (cwd by default).
+1. `localtrees_resolve` — state and task ids (cwd).
 2. `localtrees_up` — idempotent start.
 3. `localtrees_url` — the URL to hand out.
 
@@ -34,18 +35,17 @@ internal.
 
 ## Hard rules
 
-- **NEVER** start `npm run dev`, `vite` or `next dev` by hand: localtrees loses
-  track of it, `localtrees_down` will not stop it, and its port collides with
-  another worktree. Use `localtrees_up`.
+- **NEVER** start `npm run dev`, `vite` or `next dev` by hand: localtrees
+  loses track, `localtrees_down` will not stop it, and its port collides;
+  use `localtrees_up`.
 - **NEVER** hand out a backend port: the identity is the hostname. Give the URL
   `localtrees_url` returns; it may include the proxy port.
 - **NEVER** retry an `exited` service before reading `localtrees_logs`.
 - **NEVER** give `localtrees_task` a made-up command: only ids from
   `localtrees_resolve`.
-- If `localtrees_url` has no URL, the action is `localtrees_up`: never guess or
-  open a port.
-- `localtrees_down` never deletes volumes and keeps the database running only if
-  another worktree uses it. Do not "fix" that by stopping docker by hand.
+- If `localtrees_url` has no URL, run `localtrees_up`; never guess a port.
+- `localtrees_down` never deletes volumes; it keeps the database only if another
+  worktree uses it. Do not stop docker by hand.
 
 ## Errors and jobs
 

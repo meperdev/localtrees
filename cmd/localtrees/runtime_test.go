@@ -1,9 +1,13 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"localtrees/internal/client"
 )
 
 func TestCheckBind(t *testing.T) {
@@ -95,36 +99,149 @@ func TestListenUnixSocketIs0600(t *testing.T) {
 	}
 }
 
-// serveArgs is the pure argv builder for a detached daemon. It must always
-// carry the bind address, and flag a non-loopback one as unsafe so the daemon
-// starts without dying on its own checkBind guard.
-func TestServeArgsKeepBind(t *testing.T) {
-	cases := []struct {
-		name       string
-		bind       string
-		wantUnsafe bool
-	}{
-		{name: "loopback", bind: "127.0.0.1"},
-		{name: "default", bind: "127.0.0.1"},
-		{name: "all interfaces", bind: "0.0.0.0", wantUnsafe: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			args := serveArgs("/cfg", 7080, tc.bind)
+// serveArgs is the pure argv builder for a detached daemon. It carries the
+// bind it is given and never re-adds --unsafe-bind behind the user's back: a
+// restart that inherits a non-loopback bind would silently re-expose the
+// control API.
+func TestServeArgsNeverAutoAddsUnsafeBind(t *testing.T) {
+	for _, bind := range []string{"127.0.0.1", "localhost", "::1", "0.0.0.0"} {
+		t.Run(bind, func(t *testing.T) {
+			args := serveArgs("/cfg", 7080, bind)
 			if len(args) == 0 || args[0] != "serve" {
 				t.Fatalf("args = %v, want them to start with serve", args)
 			}
-			if !containsArg(args, "--bind", tc.bind) {
-				t.Fatalf("args = %v, want --bind %s", args, tc.bind)
+			if !containsArg(args, "--bind", bind) {
+				t.Fatalf("args = %v, want --bind %s", args, bind)
 			}
-			if containsArg(args, "--port", "7080") == false {
+			if !containsArg(args, "--port", "7080") {
 				t.Fatalf("args = %v, want --port 7080", args)
 			}
-			if got := containsArg(args, "--unsafe-bind", ""); got != tc.wantUnsafe {
-				t.Fatalf("args = %v, unsafe = %v, want %v", args, got, tc.wantUnsafe)
+			if containsArg(args, "--unsafe-bind", "") {
+				t.Fatalf("args = %v, must never carry --unsafe-bind", args)
 			}
 		})
 	}
+}
+
+func TestDecideDaemon(t *testing.T) {
+	runningOn80 := client.Info{OK: true, Config: "/cfg", Port: 80, Bind: "127.0.0.1"}
+	cases := []struct {
+		name     string
+		running  bool
+		info     client.Info
+		cfg      string
+		port     int
+		explicit bool
+		want     daemonAction
+	}{
+		{
+			name:    "same config and no explicit port adopts the running 80",
+			running: true, info: runningOn80, cfg: "/cfg", port: 7080, want: actionReuse,
+		},
+		{
+			name:    "same config and same port reuses",
+			running: true, info: runningOn80, cfg: "/cfg", port: 80, explicit: true, want: actionReuse,
+		},
+		{
+			name:    "explicit different port restarts",
+			running: true, info: runningOn80, cfg: "/cfg", port: 7080, explicit: true, want: actionRestart,
+		},
+		{
+			name:    "different config restarts",
+			running: true, info: client.Info{OK: true, Config: "/other", Port: 7080}, cfg: "/cfg", port: 7080, want: actionRestart,
+		},
+		{
+			name:    "nothing running starts",
+			running: false, cfg: "/cfg", port: 7080, want: actionStart,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := decideDaemon(tc.running, tc.info, tc.cfg, tc.port, tc.explicit); got != tc.want {
+				t.Fatalf("decideDaemon = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A restart preserves the previous bind only when it is loopback. A daemon
+// that had been exposed on a LAN address comes back on 127.0.0.1 with a hint,
+// never on the exposed address by accident.
+func TestRestartBindKeepsOnlyLoopback(t *testing.T) {
+	cases := []struct {
+		name       string
+		previous   string
+		wantBind   string
+		wantWarned bool
+	}{
+		{name: "ipv4 loopback", previous: "127.0.0.1", wantBind: "127.0.0.1"},
+		{name: "localhost", previous: "localhost", wantBind: "localhost"},
+		{name: "ipv6 loopback", previous: "::1", wantBind: "::1"},
+		{name: "empty falls back to loopback", previous: "", wantBind: "127.0.0.1"},
+		{name: "wildcard resets to loopback", previous: "0.0.0.0", wantBind: "127.0.0.1", wantWarned: true},
+		{name: "lan resets to loopback", previous: "192.168.1.10", wantBind: "127.0.0.1", wantWarned: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bind, warning := restartBind(tc.previous)
+			if bind != tc.wantBind {
+				t.Fatalf("restartBind(%q) bind = %q, want %q", tc.previous, bind, tc.wantBind)
+			}
+			if tc.wantWarned {
+				if warning == "" || !strings.Contains(warning, tc.previous) || !strings.Contains(warning, "--unsafe-bind") {
+					t.Fatalf("warning = %q, want %q and --unsafe-bind", warning, tc.previous)
+				}
+			} else if warning != "" {
+				t.Fatalf("warning = %q, want none", warning)
+			}
+		})
+	}
+}
+
+func TestListenProxySingleListenerForExplicitBind(t *testing.T) {
+	port := freeLoopbackPort(t)
+	lns, err := listenProxy("127.0.0.1", port, false)
+	if err != nil {
+		t.Fatalf("listenProxy: %v", err)
+	}
+	defer closeListeners(lns)
+	if len(lns) != 1 {
+		t.Fatalf("listeners = %d, want 1 for an explicit bind", len(lns))
+	}
+}
+
+func TestListenProxyDualStackForDefaultBind(t *testing.T) {
+	if !ipv6LoopbackAvailable() {
+		t.Skip("::1 is not available on this host")
+	}
+	port := freeLoopbackPort(t)
+	lns, err := listenProxy("127.0.0.1", port, true)
+	if err != nil {
+		t.Fatalf("listenProxy: %v", err)
+	}
+	defer closeListeners(lns)
+	if len(lns) != 2 {
+		t.Fatalf("listeners = %d, want 2 for the default bind", len(lns))
+	}
+}
+
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("free port: %v", err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func ipv6LoopbackAvailable() bool {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	_ = ln.Close()
+	return true
 }
 
 // containsArg reports whether args has flag followed by value. An empty value
