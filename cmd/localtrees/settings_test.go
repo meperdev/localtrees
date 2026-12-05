@@ -24,8 +24,12 @@ func TestResolvePort(t *testing.T) {
 		settings func() (int, bool)
 		want     int
 		explicit bool
+		wantErr  bool
 	}{
 		{name: "flag wins", flagSet: true, flagPort: 9000, env: "8080", settings: stored(7070, true), want: 9000, explicit: true},
+		{name: "explicit port zero is an error", flagSet: true, flagPort: 0, env: "8080", settings: stored(7070, true), wantErr: true},
+		{name: "explicit port over max is an error", flagSet: true, flagPort: 70000, wantErr: true},
+		{name: "explicit negative port is an error", flagSet: true, flagPort: -1, wantErr: true},
 		{name: "env wins over settings", env: "8080", settings: stored(7070, true), want: 8080, explicit: true},
 		{name: "invalid env ignored", env: "0", settings: stored(7070, true), want: 7070, explicit: true},
 		{name: "non numeric env ignored", env: "abc", settings: stored(7070, true), want: 7070, explicit: true},
@@ -35,7 +39,16 @@ func TestResolvePort(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, explicit := resolvePort(tc.flagSet, tc.flagPort, tc.env, tc.settings)
+			got, explicit, err := resolvePort(tc.flagSet, tc.flagPort, tc.env, tc.settings)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolvePort = (%d, %v, nil), want an out-of-range error", got, explicit)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolvePort returned %v, want nil", err)
+			}
 			if got != tc.want || explicit != tc.explicit {
 				t.Fatalf("resolvePort = (%d, %v), want (%d, %v)", got, explicit, tc.want, tc.explicit)
 			}
@@ -113,6 +126,19 @@ func TestConfigSetPortRejectsOutOfRange(t *testing.T) {
 	}
 	if _, ok := readSettingsPort(); ok {
 		t.Fatal("invalid config set wrote a settings file")
+	}
+}
+
+// An explicit out-of-range --port must fail before the daemon is contacted or
+// any listener is opened, not quietly fall back to the default.
+func TestCmdServeRejectsOutOfRangePort(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	err := cmdServe([]string{"--port", "70000"})
+	if err == nil {
+		t.Fatal("cmdServe accepted --port 70000")
+	}
+	if !strings.Contains(err.Error(), "fuera de rango") {
+		t.Fatalf("error = %v, want a Spanish out-of-range message", err)
 	}
 }
 

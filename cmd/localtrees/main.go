@@ -206,7 +206,9 @@ func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock"
 // same proxy port: one started with DEVDATA_CONFIG=other would otherwise
 // resolve paths against the wrong projects and say nothing.
 func ensureDaemon(c *common) (*client.Client, error) {
-	c.resolveProxyPort()
+	if _, _, err := c.resolveProxyPort(); err != nil {
+		return nil, err
+	}
 
 	cl := client.New(socketPath())
 	bind := "127.0.0.1"
@@ -301,7 +303,9 @@ func cmdServe(args []string) error {
 	if err := checkBind(*bind, *unsafeBind); err != nil {
 		return err
 	}
-	c.resolveProxyPort()
+	if _, _, err := c.resolveProxyPort(); err != nil {
+		return err
+	}
 
 	if err := secureDir(runtimeDir()); err != nil {
 		return err

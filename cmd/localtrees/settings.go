@@ -114,36 +114,45 @@ func writeSettingsPort(port int) error {
 	return nil
 }
 
-// resolvePort is the pure precedence chain:
+// resolvePort is the precedence chain:
 //
 //	--port (when explicitly set) > LOCALTREES_PORT > settings file > default
 //
 // Only the default is non-explicit. A client that asked for nothing is
 // allowed to adopt the port a running daemon already owns; an explicit request
-// (flag, env or saved setting) is not overridden.
-func resolvePort(flagSet bool, flagPort int, env string, stored func() (int, bool)) (port int, explicit bool) {
-	if flagSet && validPort(flagPort) {
-		return flagPort, true
+// (flag, env or saved setting) is not overridden. An explicit --port outside
+// 1..65535 is an error instead of a silent fallback; an invalid
+// LOCALTREES_PORT is ignored with a warning.
+func resolvePort(flagSet bool, flagPort int, env string, stored func() (int, bool)) (port int, explicit bool, err error) {
+	if flagSet {
+		if !validPort(flagPort) {
+			return 0, false, fmt.Errorf("--port %d fuera de rango (1-65535)", flagPort)
+		}
+		return flagPort, true, nil
 	}
-	if n, err := strconv.Atoi(strings.TrimSpace(env)); err == nil && validPort(n) {
-		return n, true
+	if env != "" {
+		if n, parseErr := strconv.Atoi(strings.TrimSpace(env)); parseErr == nil && validPort(n) {
+			return n, true, nil
+		}
+		fmt.Fprintf(os.Stderr, "localtrees: ignoro LOCALTREES_PORT=%q (fuera de rango 1-65535)\n", env)
 	}
 	if stored != nil {
 		if n, ok := stored(); ok && validPort(n) {
-			return n, true
+			return n, true, nil
 		}
 	}
-	return defaultPort, false
+	return defaultPort, false, nil
 }
 
 func validPort(port int) bool { return port >= minPort && port <= maxPort }
 
 // resolveProxyPort fills common.port and common.portExplicit from the real
 // environment. It is idempotent so a caller can adopt the running daemon's
-// port afterwards and still resolve again without losing it.
-func (c *common) resolveProxyPort() (int, bool) {
+// port afterwards and still resolve again without losing it. Callers must
+// fail before touching the daemon when it returns an error.
+func (c *common) resolveProxyPort() (int, bool, error) {
 	if c.portResolved {
-		return c.port, c.portExplicit
+		return c.port, c.portExplicit, nil
 	}
 	flagSet := false
 	if c.fs != nil {
@@ -153,9 +162,13 @@ func (c *common) resolveProxyPort() (int, bool) {
 			}
 		})
 	}
-	c.port, c.portExplicit = resolvePort(flagSet, c.port, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
+	port, explicit, err := resolvePort(flagSet, c.port, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
+	if err != nil {
+		return 0, false, err
+	}
+	c.port, c.portExplicit = port, explicit
 	c.portResolved = true
-	return c.port, c.portExplicit
+	return c.port, c.portExplicit, nil
 }
 
 const privilegedPortHint = `Para escuchar en :80 sin sudo, habilitá el puerto una sola vez:
@@ -180,7 +193,10 @@ func cmdConfig(args []string) error {
 		if len(rest) != 2 || rest[1] != "port" {
 			return errors.New("uso: localtrees config get port")
 		}
-		port, _ := resolvePort(false, 0, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
+		port, _, err := resolvePort(false, 0, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
+		if err != nil {
+			return err
+		}
 		fmt.Println(port)
 		return nil
 	case "set":
