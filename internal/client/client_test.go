@@ -265,3 +265,33 @@ func TestDownAllCallsTheEndpoint(t *testing.T) {
 		t.Errorf("called %q, want POST /api/down-all", called)
 	}
 }
+
+// Info must decode the bind address reported by /api/health so the CLI can
+// restart the daemon with the same listener.
+func TestInfoDecodesBind(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sock := filepath.Join(dir, "h.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"config":"/c","port":7080,"bind":"0.0.0.0","pid":9}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	info, err := New(sock).Info()
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if info.Bind != "0.0.0.0" {
+		t.Fatalf("bind = %q, want 0.0.0.0", info.Bind)
+	}
+}

@@ -198,9 +198,15 @@ func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock"
 // resolve paths against the wrong projects and say nothing.
 func ensureDaemon(c *common) (*client.Client, error) {
 	cl := client.New(socketPath())
+	bind := "127.0.0.1"
 	if info, err := cl.Info(); err == nil {
 		if info.Config == c.configDir() && info.Port == c.port {
 			return cl, nil
+		}
+		// The old daemon may be listening somewhere else. Preserve its bind
+		// across the restart instead of silently falling back to loopback.
+		if info.Bind != "" {
+			bind = info.Bind
 		}
 		fmt.Fprintf(os.Stderr, "localtrees: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
 			info.Config, info.Port, c.configDir(), c.port)
@@ -234,7 +240,7 @@ func ensureDaemon(c *common) (*client.Client, error) {
 		return nil, err
 	}
 
-	cmd := exec.Command(exe, "serve", "--config", c.configDir(), "--port", strconv.Itoa(c.port))
+	cmd := exec.Command(exe, serveArgs(c.configDir(), c.port, bind)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin = nil
 	cmd.Stdout = f
@@ -278,6 +284,7 @@ func cmdServe(args []string) error {
 	_ = os.Remove(sock)
 
 	d := daemon.New(c.configDir(), c.port, runtimeDir())
+	d.SetBind(*bind)
 	if err := d.Rebuild(); err != nil {
 		return err
 	}

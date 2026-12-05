@@ -85,12 +85,22 @@ func (d *Daemon) composeDown(p config.Project, s config.Service) error {
 	return nil
 }
 
+// dockerProbeTTL is how long a compose running-state probe is reused. The
+// dashboard polls every two seconds, so one probe per window is enough.
+var dockerProbeTTL = 2 * time.Second
+
 // invalidateDocker drops the cached probe so the next status reflects the
 // change immediately instead of waiting for the TTL.
 func (d *Daemon) invalidateDocker(project, service string) {
 	d.mu.Lock()
-	delete(d.dockerCache, project+"/"+service)
+	delete(d.dockerCache, composeCacheKey(project, service))
 	d.mu.Unlock()
+}
+
+// composeCacheKey scopes a cached probe to one service. Two services of the
+// same compose project (db, redis) have independent live states.
+func composeCacheKey(project, service string) string {
+	return composeProject(project) + "/" + service
 }
 
 type dockerProbe struct {
@@ -98,13 +108,45 @@ type dockerProbe struct {
 	at time.Time
 }
 
+// addDockerUser records that an instance started the project's compose
+// services, so another worktree's Down cannot stop a shared database.
+func (d *Daemon) addDockerUser(project, worktree string) {
+	k := key(project, worktree, "")
+	cp := composeProject(project)
+	d.mu.Lock()
+	users := d.dockerUsers[cp]
+	if users == nil {
+		users = map[string]bool{}
+		d.dockerUsers[cp] = users
+	}
+	users[k] = true
+	d.mu.Unlock()
+}
+
+// removeDockerUser drops an instance from the compose user set.
+func (d *Daemon) removeDockerUser(project, worktree string) {
+	k := key(project, worktree, "")
+	cp := composeProject(project)
+	d.mu.Lock()
+	if users := d.dockerUsers[cp]; users != nil {
+		delete(users, k)
+		if len(users) == 0 {
+			delete(d.dockerUsers, cp)
+		}
+	}
+	d.mu.Unlock()
+}
+
 // composeRunning probes a container, cached briefly: the dashboard polls every
-// two seconds and a `docker compose ps` per service per poll is too much.
+// two seconds and a `docker compose ps` per service per poll is too much. The
+// cache is per service: services of one compose project (db, redis) report
+// independent live states.
 func (d *Daemon) composeRunning(p config.Project, s config.Service) bool {
-	key := p.ID + "/" + s.ID
+	cp := composeProject(p.ID)
+	cacheKey := composeCacheKey(p.ID, s.ID)
 
 	d.mu.Lock()
-	if probe, ok := d.dockerCache[key]; ok && time.Since(probe.at) < 3*time.Second {
+	if probe, ok := d.dockerCache[cacheKey]; ok && time.Since(probe.at) < dockerProbeTTL {
 		d.mu.Unlock()
 		return probe.up
 	}
@@ -114,14 +156,14 @@ func (d *Daemon) composeRunning(p config.Project, s config.Service) bool {
 	up := false
 	if _, err := os.Stat(gen); err == nil {
 		if _, selected, err := d.ensureComposed(p, s); err == nil {
-			if running, err := d.docker.Running(p.Dir, gen, composeProject(p.ID), selected); err == nil {
+			if running, err := d.docker.Running(p.Dir, gen, cp, selected); err == nil {
 				up = running
 			}
 		}
 	}
 
 	d.mu.Lock()
-	d.dockerCache[key] = dockerProbe{up: up, at: time.Now()}
+	d.dockerCache[cacheKey] = dockerProbe{up: up, at: time.Now()}
 	d.mu.Unlock()
 	return up
 }
@@ -167,9 +209,21 @@ func (d *Daemon) RunTask(path, id string, timeout time.Duration) (TaskResult, er
 // dockerReady is the user-facing reason docker services cannot start.
 func (d *Daemon) dockerReady() error { return d.docker.Available() }
 
-// keepDocker reports whether another worktree of the same project still has a
-// live managed service, in which case the shared database must stay up.
+// keepDocker reports whether another instance of the same project still uses
+// the shared compose services. It checks both the instances that started them
+// through Up and the supervisor processes of another worktree. The returned
+// owner is what the notice names.
 func (d *Daemon) keepDocker(project, worktreeTag string) (bool, string) {
+	self := key(project, worktreeTag, "")
+	d.mu.Lock()
+	for user := range d.dockerUsers[composeProject(project)] {
+		if user != self {
+			d.mu.Unlock()
+			return true, user
+		}
+	}
+	d.mu.Unlock()
+
 	for _, st := range d.mgr.List() {
 		if st.Project != project || st.Worktree == worktreeTag || st.State == "exited" {
 			continue

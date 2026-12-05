@@ -2,8 +2,37 @@ package docker
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+// fakeDocker installs a fake `docker` executable on a private PATH and returns
+// the file where the script records every invocation. The script never reaches
+// the real docker CLI.
+func fakeDocker(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls.log")
+	script := "#!/bin/sh\necho \"$@\" >> \"$DOCKER_LOG\"\n" + body
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	t.Setenv("DOCKER_LOG", logPath)
+	t.Setenv("PATH", dir)
+	return logPath
+}
+
+func shrink(t *testing.T, target *time.Duration, d time.Duration) {
+	t.Helper()
+	old := *target
+	*target = d
+	t.Cleanup(func() { *target = old })
+}
 
 func decodeJSON(s string) (map[string]any, error) {
 	var raw map[string]any
@@ -134,5 +163,94 @@ func TestComposeProjectName(t *testing.T) {
 		if got := ComposeProjectName(in); got != want {
 			t.Errorf("ComposeProjectName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A hung `docker compose ps` must not block the caller forever: the probe
+// timeout cancels the child and returns an English error naming the duration.
+func TestProbeTimesOut(t *testing.T) {
+	shrink(t, &probeTimeout, 200*time.Millisecond)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("DOCKER_PID", pidFile)
+	fakeDocker(t, `case "$*" in
+  info) exit 0 ;;
+  *" ps "*)
+    echo $$ > "$DOCKER_PID"
+    exec /bin/sleep 30
+    ;;
+esac
+exit 0
+`)
+
+	c := Detect()
+	start := time.Now()
+	_, err := c.Running(t.TempDir(), "gen.json", "localtrees-p", "db")
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("Running returned nil, want a timeout error")
+	}
+	if !strings.Contains(err.Error(), "timed out after 200ms") {
+		t.Fatalf("error = %q, want it to name the probe timeout", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Running took %s, want it bounded by the probe timeout", elapsed)
+	}
+
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read fake pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil {
+		t.Fatalf("parse fake pid: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); err == syscall.ESRCH {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake docker process %d still alive after the timeout", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// `compose up -d` may legitimately run for minutes. It must use the up
+// timeout, not the short probe one, so shrink the probe budget and let up
+// outlive it.
+func TestComposeUpUsesLongTimeout(t *testing.T) {
+	shrink(t, &probeTimeout, 50*time.Millisecond)
+	shrink(t, &upTimeout, 3*time.Second)
+	fakeDocker(t, `case "$*" in
+  info) exit 0 ;;
+  *" up "*) /bin/sleep 1 ;;
+esac
+exit 0
+`)
+
+	c := Detect()
+	if err := c.Up(t.TempDir(), "gen.json", "localtrees-p"); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+}
+
+// A failed detection must be retried after the retry interval instead of being
+// cached for the whole process lifetime.
+func TestDetectionRetriesAfterFailure(t *testing.T) {
+	shrink(t, &detectRetry, 50*time.Millisecond)
+	t.Setenv("PATH", t.TempDir()) // no docker, no sudo
+
+	c := Detect()
+	if err := c.Available(); err == nil {
+		t.Fatal("Available = nil with no docker on PATH, want a failure")
+	}
+
+	fakeDocker(t, "case \"$*\" in\n  info) exit 0 ;;\nesac\nexit 0\n")
+	time.Sleep(detectRetry + 20*time.Millisecond)
+
+	if err := c.Available(); err != nil {
+		t.Fatalf("Available after retry = %v, want nil", err)
 	}
 }

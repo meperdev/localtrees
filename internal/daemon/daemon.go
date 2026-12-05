@@ -60,11 +60,16 @@ type Instance struct {
 type Daemon struct {
 	cfgDir      string
 	proxyPort   int
+	bind        string // serve --bind; reported by /api/health
 	runtimeDir  string
 	mgr         *supervisor.Manager
 	docker      *docker.Client
 	mu          sync.Mutex
 	dockerCache map[string]dockerProbe
+	// dockerUsers records, per compose project, the instance keys that started
+	// its compose services through Up. Down only stops compose when this set
+	// is empty for every other instance.
+	dockerUsers map[string]map[string]bool
 	table       atomic.Pointer[router.Table]
 	problems    atomic.Pointer[[]string]
 
@@ -89,12 +94,22 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs"), filepath.Join(runtimeDir, "procs.json")),
 		docker:      docker.Detect(),
 		dockerCache: map[string]dockerProbe{},
+		dockerUsers: map[string]map[string]bool{},
 		instMu:      map[string]*sync.Mutex{},
 		jobs:        map[string]*job{},
 	}
 	d.table.Store(emptyTable())
 	d.problems.Store(&[]string{})
 	return d
+}
+
+// SetBind records the address the proxy listens on. The serve command calls it
+// once at startup; /api/health reports it so a client can restart the daemon
+// with the same bind.
+func (d *Daemon) SetBind(bind string) {
+	d.mu.Lock()
+	d.bind = bind
+	d.mu.Unlock()
 }
 
 // lockInstance serializes Up and Down for one project+worktree and returns the
@@ -319,6 +334,7 @@ func (d *Daemon) startInstance(inst Instance, only []string) ([]upTarget, error)
 		if err := d.composeUp(p, s); err != nil {
 			return nil, err
 		}
+		d.addDockerUser(inst.Project, inst.Worktree)
 	}
 
 	targets := make([]upTarget, 0, len(p.Services))
@@ -422,13 +438,23 @@ func (d *Daemon) Down(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return d.downInstance(inst)
+}
 
+// downInstance stops one already-resolved instance. It is separate from Down
+// so callers that hold a worktree tag (Up started it, for example) can test the
+// docker user bookkeeping without a git checkout.
+func (d *Daemon) downInstance(inst Instance) (string, error) {
 	unlock := d.lockInstance(inst.Project, inst.Worktree)
 	defer unlock()
 
 	if err := d.mgr.DownAll(key(inst.Project, inst.Worktree, "")); err != nil {
 		return "", err
 	}
+
+	// This instance no longer uses the compose services. Only after removing
+	// it can keepDocker tell whether another instance still does.
+	d.removeDockerUser(inst.Project, inst.Worktree)
 
 	notice := ""
 	store, _, err := config.LoadDir(d.cfgDir)
@@ -768,10 +794,14 @@ func (d *Daemon) API() http.Handler {
 		// The config dir and port are part of the identity: a client that
 		// asked for a different config must not be silently served by this
 		// daemon.
+		d.mu.Lock()
+		bind := d.bind
+		d.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
 			"config": d.cfgDir,
 			"port":   d.proxyPort,
+			"bind":   bind,
 			"pid":    os.Getpid(),
 		})
 	})

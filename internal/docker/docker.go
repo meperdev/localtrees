@@ -5,6 +5,7 @@ package docker
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,55 +13,102 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+)
+
+// Every docker invocation is bounded. Probes are read-only and must answer
+// fast; compose up can build images and boot a database, and down may need to
+// stop the containers first.
+var (
+	probeTimeout = 5 * time.Second
+	upTimeout    = 5 * time.Minute
+	downTimeout  = 2 * time.Minute
+
+	// detectRetry is how long a failed detection is cached before retrying.
+	// A success is cached for the process lifetime.
+	detectRetry = 30 * time.Second
 )
 
 // Client runs docker, escalating through `sudo -n` when the socket denies the
 // current user. It never prompts: a daemon has no terminal, and a dialog
 // opened from a background process is a hang.
 type Client struct {
-	once   sync.Once
-	prefix []string
-	err    error
+	mu       sync.Mutex
+	resolved bool
+	at       time.Time
+	prefix   []string
+	err      error
 }
 
 // Detect returns a client usable from this process.
 func Detect() *Client { return &Client{} }
 
 func (c *Client) resolve() {
-	c.once.Do(func() {
-		if _, err := exec.Command("docker", "info").Output(); err == nil {
-			c.prefix = []string{"docker"}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.resolved {
+		// A working docker is cached forever. A failure is retried after
+		// detectRetry so starting docker later recovers without a restart.
+		if c.err == nil || time.Since(c.at) < detectRetry {
 			return
 		}
-		if _, err := exec.Command("sudo", "-n", "docker", "info").Output(); err == nil {
-			c.prefix = []string{"sudo", "-n", "docker"}
-			return
-		}
+	}
+
+	c.prefix, c.err = nil, nil
+	switch {
+	case c.probe("docker", "info"):
+		c.prefix = []string{"docker"}
+	case c.probe("sudo", "-n", "docker", "info"):
+		c.prefix = []string{"sudo", "-n", "docker"}
+	default:
 		c.err = errors.New("docker is not responding and `sudo -n docker` is not either: add your user to the docker group")
-	})
+	}
+	c.resolved = true
+	c.at = time.Now()
+}
+
+// probe runs one detection command with the probe deadline.
+func (c *Client) probe(name string, args ...string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second
+	return cmd.Run() == nil
 }
 
 // Available reports why docker cannot be used, when it cannot.
 func (c *Client) Available() error {
 	c.resolve()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.err
 }
 
-func (c *Client) run(dir string, args ...string) (string, error) {
+func (c *Client) run(timeout time.Duration, dir string, args ...string) (string, error) {
 	c.resolve()
-	if c.err != nil {
-		return "", c.err
+	c.mu.Lock()
+	prefix := append([]string{}, c.prefix...)
+	cErr := c.err
+	c.mu.Unlock()
+	if cErr != nil {
+		return "", cErr
 	}
 
-	bin := c.prefix[0]
-	argv := append(append([]string{}, c.prefix[1:]...), args...)
-	cmd := exec.Command(bin, argv...)
+	bin := prefix[0]
+	argv := append(append([]string{}, prefix[1:]...), args...)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Dir = dir
+	cmd.WaitDelay = time.Second
 
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("docker %s timed out after %s", subcommand(args), timeout)
+		}
 		msg := strings.TrimSpace(errb.String())
 		if msg == "" {
 			msg = err.Error()
@@ -70,10 +118,25 @@ func (c *Client) run(dir string, args ...string) (string, error) {
 	return out.String(), nil
 }
 
+// subcommand names the docker or compose command for a timeout error, so the
+// message says what hung instead of dumping the whole argv.
+func subcommand(args []string) string {
+	for _, a := range args {
+		switch a {
+		case "up", "down", "ps", "config":
+			return a
+		}
+	}
+	if len(args) > 0 {
+		return args[0]
+	}
+	return "command"
+}
+
 // Config reads a compose file and returns its normalised JSON form. This does
 // not talk to the daemon, so it works before docker access is granted.
 func (c *Client) Config(dir, file string) (map[string]any, error) {
-	out, err := c.run(dir, "compose", "-f", file, "config", "--format", "json")
+	out, err := c.run(probeTimeout, dir, "compose", "-f", file, "config", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -180,19 +243,19 @@ func ComposeProjectName(id string) string {
 
 // Up starts the isolated compose project.
 func (c *Client) Up(dir, generated, projectName string) error {
-	_, err := c.run(dir, "compose", "-p", projectName, "-f", generated, "up", "-d")
+	_, err := c.run(upTimeout, dir, "compose", "-p", projectName, "-f", generated, "up", "-d")
 	return err
 }
 
 // Down stops the isolated compose project.
 func (c *Client) Down(dir, generated, projectName string) error {
-	_, err := c.run(dir, "compose", "-p", projectName, "-f", generated, "down")
+	_, err := c.run(downTimeout, dir, "compose", "-p", projectName, "-f", generated, "down")
 	return err
 }
 
 // Running reports whether the compose service has a live container.
 func (c *Client) Running(dir, generated, projectName, service string) (bool, error) {
-	out, err := c.run(dir, "compose", "-p", projectName, "-f", generated, "ps", "-q", service)
+	out, err := c.run(probeTimeout, dir, "compose", "-p", projectName, "-f", generated, "ps", "-q", service)
 	if err != nil {
 		return false, err
 	}

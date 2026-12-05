@@ -248,3 +248,31 @@ func TestAPIDownAllStopsEverything(t *testing.T) {
 		}
 	}
 }
+
+// /api/health must report the bind address so a client restarting the daemon
+// can preserve it instead of falling back to the default loopback.
+func TestHealthReportsBind(t *testing.T) {
+	d := New(t.TempDir(), 80, t.TempDir())
+	d.SetBind("0.0.0.0")
+
+	srv := httptest.NewServer(d.API())
+	defer srv.Close()
+
+	res, err := srv.Client().Get(srv.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET health: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	var out struct {
+		Bind string `json:"bind"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Bind != "0.0.0.0" {
+		t.Fatalf("bind = %q, want 0.0.0.0", out.Bind)
+	}
+}

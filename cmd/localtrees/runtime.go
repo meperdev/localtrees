@@ -4,8 +4,28 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"syscall"
 )
+
+// serveArgs builds the argv for a detached daemon. It always carries the bind
+// address, and marks a non-loopback one unsafe so the daemon does not die on
+// its own checkBind guard.
+func serveArgs(configDir string, port int, bind string) []string {
+	if bind == "" {
+		bind = "127.0.0.1"
+	}
+	args := []string{
+		"serve",
+		"--config", configDir,
+		"--port", strconv.Itoa(port),
+		"--bind", bind,
+	}
+	if checkBind(bind, false) != nil {
+		args = append(args, "--unsafe-bind")
+	}
+	return args
+}
 
 // checkBind refuses a non-loopback listen address unless the user explicitly
 // accepts the exposure with --unsafe-bind. The dashboard is protected, but the

@@ -94,3 +94,49 @@ func TestListenUnixSocketIs0600(t *testing.T) {
 		t.Fatalf("socket mode = %04o, want 0600", got)
 	}
 }
+
+// serveArgs is the pure argv builder for a detached daemon. It must always
+// carry the bind address, and flag a non-loopback one as unsafe so the daemon
+// starts without dying on its own checkBind guard.
+func TestServeArgsKeepBind(t *testing.T) {
+	cases := []struct {
+		name       string
+		bind       string
+		wantUnsafe bool
+	}{
+		{name: "loopback", bind: "127.0.0.1"},
+		{name: "default", bind: "127.0.0.1"},
+		{name: "all interfaces", bind: "0.0.0.0", wantUnsafe: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := serveArgs("/cfg", 7080, tc.bind)
+			if len(args) == 0 || args[0] != "serve" {
+				t.Fatalf("args = %v, want them to start with serve", args)
+			}
+			if !containsArg(args, "--bind", tc.bind) {
+				t.Fatalf("args = %v, want --bind %s", args, tc.bind)
+			}
+			if containsArg(args, "--port", "7080") == false {
+				t.Fatalf("args = %v, want --port 7080", args)
+			}
+			if got := containsArg(args, "--unsafe-bind", ""); got != tc.wantUnsafe {
+				t.Fatalf("args = %v, unsafe = %v, want %v", args, got, tc.wantUnsafe)
+			}
+		})
+	}
+}
+
+// containsArg reports whether args has flag followed by value. An empty value
+// matches the flag alone, which is how boolean flags are written.
+func containsArg(args []string, flag, value string) bool {
+	for i, a := range args {
+		if a != flag {
+			continue
+		}
+		if value == "" || i+1 < len(args) && args[i+1] == value {
+			return true
+		}
+	}
+	return false
+}

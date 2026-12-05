@@ -292,11 +292,12 @@ func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
 }
 
 // Info is the daemon's identity, used to detect a daemon started with another
-// config or another proxy port.
+// config or another proxy port, and to preserve its bind on a restart.
 type Info struct {
 	OK     bool   `json:"ok"`
 	Config string `json:"config"`
 	Port   int    `json:"port"`
+	Bind   string `json:"bind"`
 	PID    int    `json:"pid"`
 }
 
