@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"localtrees/internal/client"
 	"localtrees/internal/daemon"
 	"localtrees/internal/router"
 )
@@ -130,5 +131,34 @@ func TestRoutesViewCarriesPathOnlyWhenSet(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"path":"/api"`) {
 		t.Fatalf("route view lost the path: %s", raw)
+	}
+}
+
+// The routes envelope is the global view, so it carries the daemon identity an
+// agent needs to notice that URLs belong to an older daemon.
+func TestDaemonViewCarriesIdentity(t *testing.T) {
+	raw, err := json.Marshal(daemonView(client.Info{
+		PID:       4321,
+		Port:      7080,
+		StartedAt: "2026-12-04T10:00:00Z",
+	}))
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got["pid"] != float64(4321) {
+		t.Errorf("pid = %v, want 4321", got["pid"])
+	}
+	if got["port"] != float64(7080) {
+		t.Errorf("port = %v, want 7080", got["port"])
+	}
+	if got["started_at"] != "2026-12-04T10:00:00Z" {
+		t.Errorf("started_at = %v, want the RFC3339 start time", got["started_at"])
+	}
+	if len(got) != 3 {
+		t.Errorf("daemon view has %d keys, want exactly pid, port, started_at: %s", len(got), raw)
 	}
 }

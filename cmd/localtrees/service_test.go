@@ -1,6 +1,9 @@
 package main
 
 import (
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -82,5 +85,207 @@ func TestServiceInstallPaths(t *testing.T) {
 	}
 	if got, want := launchAgentPath("/home/u"), "/home/u/Library/LaunchAgents/dev.localtrees.daemon.plist"; got != want {
 		t.Fatalf("launchAgentPath = %q, want %q", got, want)
+	}
+}
+
+// captureStdout runs fn and returns everything it wrote to os.Stdout. The
+// defer restores stdout even when fn calls t.Fatalf (runtime.Goexit runs
+// defers).
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	fn()
+	_ = w.Close()
+	out, readErr := io.ReadAll(r)
+	_ = r.Close()
+	if readErr != nil {
+		t.Fatalf("read stdout: %v", readErr)
+	}
+	return string(out)
+}
+
+func TestServiceLinuxInstallWritesUnitAndPrintsEnable(t *testing.T) {
+	home := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	out := captureStdout(t, func() {
+		if err := serviceLinux("install", "/opt/localtrees", "/cfg", false); err != nil {
+			t.Fatalf("install: %v", err)
+		}
+	})
+	path := systemdUserUnitPath(xdg, home)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if string(got) != renderSystemdUnit("/opt/localtrees", "/cfg") {
+		t.Fatalf("unit content mismatch:\n%s", got)
+	}
+	if !strings.Contains(out, systemdEnableCommand()) {
+		t.Errorf("install did not print the enable command: %s", out)
+	}
+}
+
+// The disable command runs/prints before the file disappears, so the unit is
+// still there when systemd reads it.
+func TestServiceLinuxUninstallPrintsDisableBeforeRemoving(t *testing.T) {
+	home := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	if err := serviceLinux("install", "/opt/localtrees", "/cfg", false); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	path := systemdUserUnitPath(xdg, home)
+
+	old := serviceExec
+	existedAtRun := false
+	serviceExec = func(string) error {
+		_, err := os.Stat(path)
+		existedAtRun = err == nil
+		return nil
+	}
+	t.Cleanup(func() { serviceExec = old })
+
+	out := captureStdout(t, func() {
+		if err := serviceLinux("uninstall", "/opt/localtrees", "/cfg", true); err != nil {
+			t.Fatalf("uninstall: %v", err)
+		}
+	})
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unit still exists after uninstall: %v", err)
+	}
+	if !existedAtRun {
+		t.Error("disable command ran after the unit was removed")
+	}
+	if !strings.Contains(out, systemdDisableCommand()) {
+		t.Errorf("uninstall did not print the disable command: %s", out)
+	}
+}
+
+func TestServiceLinuxUninstallNotInstalledIsExplicit(t *testing.T) {
+	home := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	out := captureStdout(t, func() {
+		if err := serviceLinux("uninstall", "/opt/localtrees", "/cfg", false); err != nil {
+			t.Fatalf("uninstall on a clean machine: %v", err)
+		}
+	})
+	if !strings.Contains(out, "no instalado") {
+		t.Errorf("uninstall did not say the autostart was not installed: %s", out)
+	}
+}
+
+func TestServiceDarwinInstallCreatesLogRuntimeDir(t *testing.T) {
+	home := t.TempDir()
+	runtimeBase := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeBase)
+
+	out := captureStdout(t, func() {
+		if err := serviceDarwin("install", "/opt/localtrees", "/cfg", false); err != nil {
+			t.Fatalf("install: %v", err)
+		}
+	})
+	plist := launchAgentPath(home)
+	raw, err := os.ReadFile(plist)
+	if err != nil {
+		t.Fatalf("read plist: %v", err)
+	}
+	logPath := filepath.Join(runtimeDir(), "daemon.log")
+	if !strings.Contains(string(raw), logPath) {
+		t.Errorf("plist does not point the log at %s:\n%s", logPath, raw)
+	}
+	fi, err := os.Stat(runtimeDir())
+	if err != nil {
+		t.Fatalf("runtime dir for the LaunchAgent log was not created: %v", err)
+	}
+	if !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("runtime dir = %v mode %o, want a 0700 directory", fi.IsDir(), fi.Mode().Perm())
+	}
+	if !strings.Contains(out, "'"+plist+"'") {
+		t.Errorf("bootstrap command does not quote the plist path: %s", out)
+	}
+}
+
+func TestLaunchctlCommandsQuoteThePlist(t *testing.T) {
+	plist := "/Users/a b/Library/LaunchAgents/dev.localtrees.daemon.plist"
+	if got, want := launchctlBootstrapCommand(501, plist), "launchctl bootstrap gui/501 '"+plist+"'"; got != want {
+		t.Errorf("bootstrap = %q, want %q", got, want)
+	}
+	if got, want := launchctlBootoutCommand(501, plist), "launchctl bootout gui/501 '"+plist+"'"; got != want {
+		t.Errorf("bootout = %q, want %q", got, want)
+	}
+	quoted := launchctlBootoutCommand(501, "/tmp/it's.plist")
+	if want := `'/tmp/it'\''s.plist'`; !strings.Contains(quoted, want) {
+		t.Errorf("bootout = %q, want the embedded quote escaped as %q", quoted, want)
+	}
+}
+
+// status reports file presence and, on Linux with systemctl available, prints
+// the read-only is-enabled/is-active output. The fake runner proves no real
+// systemctl is executed.
+func TestServiceStatusLinuxReportsPresenceAndSystemctl(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "localtrees.service")
+	if err := os.WriteFile(path, []byte("unit"), 0o644); err != nil {
+		t.Fatalf("write unit: %v", err)
+	}
+	var calls []string
+	oldLookup, oldRun := serviceCommandLookup, serviceCommandRun
+	serviceCommandLookup = func(string) (string, error) { return "/usr/bin/systemctl", nil }
+	serviceCommandRun = func(name string, args ...string) (string, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		switch args[2] {
+		case "is-enabled":
+			return "enabled\n", nil
+		default:
+			return "active\n", nil
+		}
+	}
+	t.Cleanup(func() { serviceCommandLookup, serviceCommandRun = oldLookup, oldRun })
+
+	out := captureStdout(t, func() {
+		if err := printServiceStatus(path, "linux"); err != nil {
+			t.Fatalf("status: %v", err)
+		}
+	})
+	for _, want := range []string{"presencia", "enabled", "active", "systemctl --user is-enabled localtrees", "systemctl --user is-active localtrees"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output does not contain %q: %s", want, out)
+		}
+	}
+	if len(calls) != 2 {
+		t.Errorf("systemctl calls = %v, want exactly is-enabled and is-active", calls)
+	}
+}
+
+func TestServiceStatusWithoutSystemctlOnlyReportsPresence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "localtrees.service")
+	oldLookup, oldRun := serviceCommandLookup, serviceCommandRun
+	serviceCommandLookup = func(string) (string, error) { return "", os.ErrNotExist }
+	serviceCommandRun = func(string, ...string) (string, error) {
+		t.Fatal("systemctl ran without being available")
+		return "", nil
+	}
+	t.Cleanup(func() { serviceCommandLookup, serviceCommandRun = oldLookup, oldRun })
+
+	out := captureStdout(t, func() {
+		if err := printServiceStatus(path, "linux"); err != nil {
+			t.Fatalf("status: %v", err)
+		}
+	})
+	if !strings.Contains(out, "no instalado") || !strings.Contains(out, "presencia") {
+		t.Errorf("status does not report file presence explicitly: %s", out)
 	}
 }

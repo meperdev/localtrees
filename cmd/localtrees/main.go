@@ -76,6 +76,8 @@ func run(args []string) error {
 		return cmdConfig(args[1:])
 	case "service":
 		return cmdService(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
 	case "ui":
 		return cmdUI(args[1:])
 	case "switch", "sw":
@@ -115,6 +117,7 @@ func usage() {
   localtrees mcp-config                                snippets para registrar el MCP
   localtrees config   get port | set port N            puerto del proxy guardado
   localtrees service  install|uninstall|status         autoarranque de usuario (Linux/macOS)
+  localtrees doctor   [--json]                         chequea config, daemon y entorno
   localtrees serve    [--port N] [--bind 127.0.0.1]    el daemon
   localtrees version
 

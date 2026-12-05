@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 
+	"localtrees/internal/client"
 	"localtrees/internal/daemon"
 	"localtrees/internal/router"
 )
@@ -53,6 +54,18 @@ func instanceView(inst daemon.Instance, withTasks bool) mcpInstance {
 		}
 	}
 	return out
+}
+
+// mcpDaemon is the identity of the daemon that owns the route table. The
+// global view carries it so an agent can notice URLs from a previous process.
+type mcpDaemon struct {
+	PID       int    `json:"pid"`
+	Port      int    `json:"port"`
+	StartedAt string `json:"started_at"`
+}
+
+func daemonView(info client.Info) mcpDaemon {
+	return mcpDaemon{PID: info.PID, Port: info.Port, StartedAt: info.StartedAt}
 }
 
 // routesView drops the backend target: it is the internal address the agent

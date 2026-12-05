@@ -32,8 +32,14 @@ func TestDetachedAttr(t *testing.T) {
 
 func TestStartTimeIdentifiesCurrentProcess(t *testing.T) {
 	token, ok := StartTime(os.Getpid())
-	if !ok || token == "" {
-		t.Fatalf("StartTime(self) = %q, %v; want a token", token, ok)
+	if !ok {
+		// StartTime only has a portable source on Linux; on macOS and other
+		// unixes adoption is disabled because a record is never trusted
+		// without a start-time token.
+		t.Skip("StartTime is unavailable on this platform")
+	}
+	if token == "" {
+		t.Fatal("StartTime(self) returned an empty token")
 	}
 	if _, err := strconv.ParseUint(token, 10, 64); err != nil {
 		t.Fatalf("StartTime token %q is not numeric: %v", token, err)

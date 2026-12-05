@@ -29,3 +29,9 @@ func secureDir(path string) error {
 func listenUnix(path string) (net.Listener, error) {
 	return nil, errors.New("unix sockets are not supported on this platform")
 }
+
+// fileOwner has no portable ownership source outside unix; doctor skips the
+// owner check there.
+func fileOwner(fi os.FileInfo) (int, bool) {
+	return 0, false
+}

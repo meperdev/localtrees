@@ -204,10 +204,14 @@ func (h *mcpHandler) handle(ctx context.Context, tool string, raw map[string]any
 		if problems == nil {
 			problems = []string{}
 		}
+		// The identity is auxiliary to the route table: a daemon that answers
+		// routes but not health still returns its routes instead of an error.
+		info, _ := cl.Info()
 		return jsonResult(struct {
 			Routes   []mcpRoute `json:"routes"`
 			Problems []string   `json:"problems"`
-		}{routesView(routes), problems})
+			Daemon   mcpDaemon  `json:"daemon"`
+		}{routesView(routes), problems, daemonView(info)})
 	}
 
 	return mcp.ErrorResult(mcp.CodeInternal, "unknown tool: "+tool, nil, nil)

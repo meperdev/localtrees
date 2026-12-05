@@ -21,8 +21,9 @@ var serviceGOOS = runtime.GOOS
 const launchAgentLabel = "dev.localtrees.daemon"
 
 // cmdService installs, removes or reports the per-user autostart entry. It
-// never runs systemctl or launchctl unless --now is passed: printing the
-// command keeps the user in control and works without a terminal.
+// never runs a mutating systemctl or launchctl command unless --now is passed:
+// printing the command keeps the user in control and works without a terminal.
+// status may run the read-only systemctl is-enabled/is-active probes on Linux.
 func cmdService(args []string) error {
 	fs := flag.NewFlagSet("service", flag.ExitOnError)
 	var cfg string
@@ -70,6 +71,25 @@ func isServiceAction(s string) bool {
 	return false
 }
 
+// serviceExec runs a mutating service command the command already printed.
+// Tests replace it so install/uninstall never touch a real init system.
+var serviceExec = func(cmdline string) error {
+	cmd := exec.Command("sh", "-c", cmdline)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// serviceCommandLookup and serviceCommandRun isolate the read-only status
+// probes. Linux tests inject both so they never execute systemctl.
+var (
+	serviceCommandLookup = exec.LookPath
+	serviceCommandRun    = func(name string, args ...string) (string, error) {
+		out, err := exec.Command(name, args...).CombinedOutput()
+		return string(out), err
+	}
+)
+
 func serviceLinux(action, exe, cfgDir string, now bool) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -93,18 +113,28 @@ func serviceLinux(action, exe, cfgDir string, now bool) error {
 		}
 		return nil
 	case "uninstall":
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			fmt.Printf("localtrees: autoarranque no instalado (%s no existe)\n", path)
+			return nil
+		} else if err != nil {
+			return err
+		}
+		// Disable before removing: systemd has to read the unit while it
+		// still exists.
+		cmdline := systemdDisableCommand()
+		fmt.Println(cmdline)
+		if now {
+			if err := runServiceCommand(cmdline); err != nil {
+				return err
+			}
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		cmdline := systemdDisableCommand()
-		fmt.Printf("localtrees: unidad systemd %s eliminada\n", path)
-		fmt.Println(cmdline)
-		if now {
-			return runServiceCommand(cmdline)
-		}
+		fmt.Printf("localtrees: unidad systemd eliminada (%s)\n", path)
 		return nil
 	case "status":
-		return printServiceStatus(path)
+		return printServiceStatus(path, "linux")
 	}
 	return nil
 }
@@ -119,6 +149,12 @@ func serviceDarwin(action, exe, cfgDir string, now bool) error {
 
 	switch action {
 	case "install":
+		// The LaunchAgent writes its log into the runtime dir; launchd will
+		// not create it, so install must prepare it before the plist points
+		// there.
+		if err := secureDir(runtimeDir()); err != nil {
+			return err
+		}
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err
 		}
@@ -133,41 +169,64 @@ func serviceDarwin(action, exe, cfgDir string, now bool) error {
 		}
 		return nil
 	case "uninstall":
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			fmt.Printf("localtrees: autoarranque no instalado (%s no existe)\n", path)
+			return nil
+		} else if err != nil {
+			return err
+		}
+		// Boot out before removing: launchd needs the plist to unload it.
+		cmdline := launchctlBootoutCommand(userID(), path)
+		fmt.Println(cmdline)
+		if now {
+			if err := runServiceCommand(cmdline); err != nil {
+				return err
+			}
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		cmdline := launchctlBootoutCommand(userID(), path)
-		fmt.Printf("localtrees: LaunchAgent %s eliminado\n", path)
-		fmt.Println(cmdline)
-		if now {
-			return runServiceCommand(cmdline)
-		}
+		fmt.Printf("localtrees: LaunchAgent eliminado (%s)\n", path)
 		return nil
 	case "status":
-		return printServiceStatus(path)
+		return printServiceStatus(path, "darwin")
 	}
 	return nil
 }
 
-func printServiceStatus(path string) error {
+// printServiceStatus reports file presence explicitly. On Linux, when the
+// systemctl binary exists, it also prints the read-only is-enabled/is-active
+// output: presence alone does not mean the unit is loaded.
+func printServiceStatus(path, goos string) error {
 	if _, err := os.Stat(path); err == nil {
-		fmt.Printf("localtrees: autoarranque instalado en %s\n", path)
-		return nil
+		fmt.Printf("localtrees: autoarranque instalado en %s (reporta presencia de archivo; no verifica que esté cargado)\n", path)
 	} else if !os.IsNotExist(err) {
 		return err
+	} else {
+		fmt.Printf("localtrees: autoarranque no instalado (%s no existe; solo se reporta presencia de archivo)\n", path)
 	}
-	fmt.Printf("localtrees: autoarranque no instalado (%s no existe)\n", path)
+
+	if goos == "linux" {
+		if _, err := serviceCommandLookup("systemctl"); err == nil {
+			printSystemctlStatus("is-enabled")
+			printSystemctlStatus("is-active")
+		}
+	}
 	return nil
+}
+
+func printSystemctlStatus(verb string) {
+	out, err := serviceCommandRun("systemctl", "--user", verb, "localtrees")
+	text := strings.TrimSpace(out)
+	if text == "" && err != nil {
+		text = err.Error()
+	}
+	fmt.Printf("  systemctl --user %s localtrees: %s\n", verb, text)
 }
 
 // runServiceCommand executes a command the command already printed. Tests must
 // never reach this path.
-func runServiceCommand(cmdline string) error {
-	cmd := exec.Command("sh", "-c", cmdline)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
+func runServiceCommand(cmdline string) error { return serviceExec(cmdline) }
 
 // systemdUserUnitPath is the per-user unit location, honouring XDG_CONFIG_HOME.
 func systemdUserUnitPath(xdgConfigHome, home string) string {
@@ -192,11 +251,18 @@ func systemdDisableCommand() string {
 }
 
 func launchctlBootstrapCommand(uid int, plist string) string {
-	return fmt.Sprintf("launchctl bootstrap gui/%d %s", uid, plist)
+	return fmt.Sprintf("launchctl bootstrap gui/%d %s", uid, shellQuote(plist))
 }
 
 func launchctlBootoutCommand(uid int, plist string) string {
-	return fmt.Sprintf("launchctl bootout gui/%d %s", uid, plist)
+	return fmt.Sprintf("launchctl bootout gui/%d %s", uid, shellQuote(plist))
+}
+
+// shellQuote wraps a path in single quotes and escapes embedded single quotes
+// with the POSIX backslash sequence, so a plist path with spaces is one
+// argument and cannot break the command.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // renderSystemdUnit builds the user unit. `serve` resolves the port itself, so

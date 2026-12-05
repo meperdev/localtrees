@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -371,5 +375,56 @@ func TestDaemonFailureMapsToGuide(t *testing.T) {
 	}
 	if body.Error.Next == nil || body.Error.Next.Tool != "localtrees_guide" {
 		t.Errorf("next = %+v, want localtrees_guide", body.Error.Next)
+	}
+}
+
+// routes is the global view: the envelope carries the daemon identity so an
+// agent can tell that a route belongs to an older daemon after a restart.
+func TestRoutesEnvelopeCarriesDaemonIdentity(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "m.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/routes", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[{"host":"api.p.localhost","project":"p","service":"api","target":"http://127.0.0.1:3004"}]`))
+	})
+	mux.HandleFunc("GET /api/problems", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[]`))
+	})
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"config":"/c","port":7080,"bind":"127.0.0.1","pid":4321,"started_at":"2026-12-04T10:00:00Z"}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	h := &mcpHandler{ensure: func() (*client.Client, error) { return client.New(sock), nil }}
+	got := h.handle(context.Background(), "localtrees_routes", map[string]any{})
+	if got.IsError {
+		t.Fatalf("routes returned an error: %s", got.Text)
+	}
+	var body struct {
+		Routes []map[string]any `json:"routes"`
+		Daemon struct {
+			PID       int    `json:"pid"`
+			Port      int    `json:"port"`
+			StartedAt string `json:"started_at"`
+		} `json:"daemon"`
+	}
+	if err := json.Unmarshal([]byte(got.Text), &body); err != nil {
+		t.Fatalf("decode %q: %v", got.Text, err)
+	}
+	if len(body.Routes) != 1 || body.Routes[0]["target"] != nil {
+		t.Errorf("routes projection = %v, want one route with no target", body.Routes)
+	}
+	if body.Daemon.PID != 4321 || body.Daemon.Port != 7080 || body.Daemon.StartedAt != "2026-12-04T10:00:00Z" {
+		t.Errorf("daemon identity = %+v, want pid/port/started_at", body.Daemon)
 	}
 }

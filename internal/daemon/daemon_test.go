@@ -282,3 +282,32 @@ func TestHealthReportsBind(t *testing.T) {
 		t.Fatalf("bind = %q, want 0.0.0.0", out.Bind)
 	}
 }
+
+// /api/health carries the daemon start time so clients can detect stale URLs
+// after a restart.
+func TestHealthReportsStartedAt(t *testing.T) {
+	d := New(t.TempDir(), 7080, t.TempDir())
+	t.Cleanup(d.Close)
+
+	srv := httptest.NewServer(d.API())
+	defer srv.Close()
+
+	res, err := srv.Client().Get(srv.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET health: %v", err)
+	}
+	defer res.Body.Close()
+	var out struct {
+		StartedAt string `json:"started_at"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	started, err := time.Parse(time.RFC3339, out.StartedAt)
+	if err != nil {
+		t.Fatalf("started_at %q is not RFC3339: %v", out.StartedAt, err)
+	}
+	if age := time.Since(started); age < -time.Minute || age > time.Minute {
+		t.Fatalf("started_at = %s, age %v; want the daemon's own start", out.StartedAt, age)
+	}
+}

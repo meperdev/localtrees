@@ -295,3 +295,33 @@ func TestInfoDecodesBind(t *testing.T) {
 		t.Fatalf("bind = %q, want 0.0.0.0", info.Bind)
 	}
 }
+
+// Info must decode started_at so clients can tell a route table belongs to an
+// older daemon after a restart.
+func TestInfoDecodesStartedAt(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sock := filepath.Join(dir, "h.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"config":"/c","port":7080,"bind":"127.0.0.1","pid":9,"started_at":"2026-12-04T10:00:00Z"}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	info, err := New(sock).Info()
+	if err != nil {
+		t.Fatalf("Info: %v", err)
+	}
+	if info.StartedAt != "2026-12-04T10:00:00Z" {
+		t.Fatalf("started_at = %q, want the RFC3339 start time", info.StartedAt)
+	}
+}

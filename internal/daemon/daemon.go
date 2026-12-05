@@ -60,7 +60,8 @@ type Instance struct {
 type Daemon struct {
 	cfgDir      string
 	proxyPort   int
-	bind        string // serve --bind; reported by /api/health
+	bind        string    // serve --bind; reported by /api/health
+	startedAt   time.Time // daemon start; reported by /api/health
 	runtimeDir  string
 	mgr         *supervisor.Manager
 	docker      *docker.Client
@@ -90,6 +91,7 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 	d := &Daemon{
 		cfgDir:      cfgDir,
 		proxyPort:   proxyPort,
+		startedAt:   time.Now(),
 		runtimeDir:  runtimeDir,
 		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs"), filepath.Join(runtimeDir, "procs.json")),
 		docker:      docker.Detect(),
@@ -836,13 +838,15 @@ func (d *Daemon) API() http.Handler {
 		// daemon.
 		d.mu.Lock()
 		bind := d.bind
+		startedAt := d.startedAt
 		d.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     true,
-			"config": d.cfgDir,
-			"port":   d.proxyPort,
-			"bind":   bind,
-			"pid":    os.Getpid(),
+			"ok":         true,
+			"config":     d.cfgDir,
+			"port":       d.proxyPort,
+			"bind":       bind,
+			"pid":        os.Getpid(),
+			"started_at": startedAt.UTC().Format(time.RFC3339),
 		})
 	})
 

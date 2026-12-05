@@ -11,14 +11,12 @@ http://<service>.<tag>.<project>.localhost:7080     one service
 ```
 
 The tag comes from the branch: `fix/login` becomes `fix-login`. The project
-comes from the config `dir`, and the worktree from `git worktree list`. Two
-checkouts of the same repo coexist without anyone choosing ports.
+comes from the config `dir`, and the worktree from `git worktree list`.
 
 The proxy listens on `127.0.0.1` and `::1` on port 7080 by default, and the
 URLs `localtrees_url` returns include the port unless it is 80.
 
-A free configured port is respected; a port taken by another worktree moves
-that worktree to a free one. A foreign process is never killed.
+A free configured port is respected; a busy one moves that worktree to a free port. A foreign process is never killed.
 
 ## Sequences by intent
 
@@ -46,14 +44,15 @@ localtrees_logs {service:"api"} -> last 80 lines, capped at 8192 bytes by defaul
 `exited` plus `not found` in the log means a missing dependency: a project
 problem; report the exact error.
 
+Run `localtrees doctor` for config, port, socket, `*.localhost`, docker and platform checks; it never starts the daemon.
+
 ### See everything running on the machine
 
 ```
 localtrees_routes -> {"routes":[{"host":"api.meperpos.localhost","project":"meperpos","service":"api"}],"problems":[]}
 ```
 
-Works across projects and also reports config problems, including routes
-omitted for a conflict.
+Works across projects and reports config problems, including conflicting routes.
 
 ### Run a task
 
