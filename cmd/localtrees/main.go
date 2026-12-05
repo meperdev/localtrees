@@ -568,7 +568,11 @@ func cmdRoutes(args []string) error {
 		return nil
 	}
 	for _, r := range routes {
-		fmt.Printf("%-48s -> %s\n", publicURL(r.Host, c.port), r.Target)
+		host := r.Host
+		if r.Path != "" {
+			host += r.Path
+		}
+		fmt.Printf("%-48s -> %s\n", publicURL(host, c.port), r.Target)
 	}
 	return nil
 }

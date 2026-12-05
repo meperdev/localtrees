@@ -28,6 +28,7 @@ type mcpService struct {
 
 type mcpRoute struct {
 	Host     string `json:"host"`
+	Path     string `json:"path,omitempty"`
 	Project  string `json:"project"`
 	Service  string `json:"service"`
 	Worktree string `json:"worktree,omitempty"`
@@ -61,6 +62,7 @@ func routesView(routes []router.Route) []mcpRoute {
 	for _, r := range routes {
 		out = append(out, mcpRoute{
 			Host:     r.Host,
+			Path:     r.Path,
 			Project:  r.Project,
 			Service:  r.Service,
 			Worktree: r.Worktree,

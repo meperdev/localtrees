@@ -114,3 +114,21 @@ func TestProjectionIsMuchSmallerThanTheDaemonStruct(t *testing.T) {
 		t.Fatalf("projection not small enough: %d vs %d", len(lean), len(full))
 	}
 }
+
+// A path route keeps its path; the host default omits the field entirely.
+func TestRoutesViewCarriesPathOnlyWhenSet(t *testing.T) {
+	got := routesView([]router.Route{
+		{Host: "web.acme.localhost", Project: "acme", Service: "web"},
+		{Host: "web.acme.localhost", Path: "/api", Project: "acme", Service: "api"},
+	})
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(raw), `"path"`) != 1 {
+		t.Fatalf("path appears %d times, want once: %s", strings.Count(string(raw), `"path"`), raw)
+	}
+	if !strings.Contains(string(raw), `"path":"/api"`) {
+		t.Fatalf("route view lost the path: %s", raw)
+	}
+}

@@ -19,20 +19,30 @@ import (
 // and a docker compose project name.
 var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,39}$`)
 
+// PathRoute maps a URL path prefix on one service's hostname to another
+// service of the same project. It lets one host serve several backends (for
+// example /api on the web host reaching the api service).
+type PathRoute struct {
+	Path        string `json:"path"`
+	Service     string `json:"service"`
+	StripPrefix bool   `json:"strip_prefix,omitempty"`
+}
+
 // Service is one process or docker service declared for a project.
 type Service struct {
-	ID        string `json:"id"`
-	Label     string `json:"label"`
-	Type      string `json:"type"`
-	Dir       string `json:"dir"`
-	Cmd       string `json:"cmd"`
-	Port      int    `json:"port"`
-	URL       string `json:"url"`
-	Health    string `json:"health"`
-	Wait      int    `json:"wait"`
-	Open      bool   `json:"open"`
-	Compose   string `json:"compose"`
-	Container string `json:"container"`
+	ID        string      `json:"id"`
+	Label     string      `json:"label"`
+	Type      string      `json:"type"`
+	Dir       string      `json:"dir"`
+	Cmd       string      `json:"cmd"`
+	Port      int         `json:"port"`
+	URL       string      `json:"url"`
+	Health    string      `json:"health"`
+	Wait      int         `json:"wait"`
+	Open      bool        `json:"open"`
+	Compose   string      `json:"compose"`
+	Container string      `json:"container"`
+	Routes    []PathRoute `json:"routes,omitempty"`
 }
 
 // Project mirrors one project JSON file. Tasks are kept raw: the router does
@@ -143,7 +153,9 @@ func LoadDir(dir string) (*Store, []error, error) {
 	return store, problems, nil
 }
 
-// validateServices reports the first invalid or duplicated service id, or "".
+// validateServices reports the first invalid or duplicated service id or path
+// route, or "". Path routes are validated against the project's full service
+// set so a typo or a self-route is a visible problem, not a silent skip.
 func validateServices(services []Service) string {
 	seen := make(map[string]bool, len(services))
 	for _, s := range services {
@@ -154,6 +166,43 @@ func validateServices(services []Service) string {
 			return fmt.Sprintf("duplicate service id %q", s.ID)
 		}
 		seen[s.ID] = true
+	}
+	for _, s := range services {
+		paths := make(map[string]bool, len(s.Routes))
+		for _, r := range s.Routes {
+			if reason := validatePathRoute(s.ID, r, seen, paths); reason != "" {
+				return reason
+			}
+		}
+	}
+	return ""
+}
+
+// validatePathRoute reports the first problem with one route, or "". seen holds
+// the paths already declared by the same owner, so duplicates are rejected
+// before they reach the router.
+func validatePathRoute(owner string, r PathRoute, services, seen map[string]bool) string {
+	p := r.Path
+	switch {
+	case !strings.HasPrefix(p, "/"):
+		return fmt.Sprintf("service %q route path %q must start with %q", owner, p, "/")
+	case p == "/":
+		return fmt.Sprintf("service %q route path must not be %q", owner, "/")
+	case strings.HasSuffix(p, "/"):
+		return fmt.Sprintf("service %q route path %q must not end with %q", owner, p, "/")
+	case len(p) > 100:
+		return fmt.Sprintf("service %q route path %q is longer than 100 characters", owner, p)
+	case strings.Contains(p, "..") || strings.ContainsAny(p, "?#"):
+		return fmt.Sprintf("service %q route path %q must not contain %q, %q or %q", owner, p, "..", "?", "#")
+	case seen[p]:
+		return fmt.Sprintf("service %q has duplicate route path %q", owner, p)
+	}
+	seen[p] = true
+	if !services[r.Service] {
+		return fmt.Sprintf("service %q route path %q targets unknown service %q", owner, p, r.Service)
+	}
+	if r.Service == owner {
+		return fmt.Sprintf("service %q route path %q cannot target itself", owner, p)
 	}
 	return ""
 }

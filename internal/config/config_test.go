@@ -232,3 +232,55 @@ func TestTaskListDecodesAndRejectsGarbage(t *testing.T) {
 		t.Fatal("expected an error for a malformed tasks block")
 	}
 }
+
+func TestValidRoutesLoad(t *testing.T) {
+	dir := writeFiles(t, map[string]string{
+		"p.json": `{"name":"P","dir":"` + t.TempDir() + `","services":[
+			{"id":"web","routes":[{"path":"/api","service":"api","strip_prefix":true}]},
+			{"id":"api"}]}`,
+	})
+	store, problems, err := LoadDir(dir)
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if len(problems) != 0 {
+		t.Fatalf("unexpected problems: %v", problems)
+	}
+	routes := store.Projects["p"].Services[0].Routes
+	if len(routes) != 1 {
+		t.Fatalf("routes = %d, want 1: %+v", len(routes), routes)
+	}
+	if routes[0].Path != "/api" || routes[0].Service != "api" || !routes[0].StripPrefix {
+		t.Errorf("route decoded wrong: %+v", routes[0])
+	}
+}
+
+func TestInvalidRouteIsAProblem(t *testing.T) {
+	cases := map[string]string{
+		"no leading slash": `[{"path":"api","service":"api"}]`,
+		"dot dot":          `[{"path":"/a/../b","service":"api"}]`,
+		"trailing slash":   `[{"path":"/api/","service":"api"}]`,
+		"bare slash":       `[{"path":"/","service":"api"}]`,
+		"query":            `[{"path":"/api?x","service":"api"}]`,
+		"fragment":         `[{"path":"/api#x","service":"api"}]`,
+		"too long":         `[{"path":"/` + strings.Repeat("a", 101) + `","service":"api"}]`,
+		"unknown service":  `[{"path":"/api","service":"nope"}]`,
+		"self route":       `[{"path":"/api","service":"web"}]`,
+		"duplicate path":   `[{"path":"/api","service":"api"},{"path":"/api","service":"api"}]`,
+	}
+	for name, routes := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := `{"name":"P","dir":"` + t.TempDir() + `","services":[` +
+				`{"id":"web","routes":` + routes + `},{"id":"api"}]}`
+			dir := writeFiles(t, map[string]string{"p.json": body})
+			store, problems, err := LoadDir(dir)
+			if err != nil {
+				t.Fatalf("LoadDir: %v", err)
+			}
+			if _, ok := store.Projects["p"]; ok {
+				t.Fatal("project with an invalid route was loaded")
+			}
+			problemFor(t, problems, "p.json")
+		})
+	}
+}

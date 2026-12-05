@@ -517,12 +517,12 @@ func (d *Daemon) rebuild() error {
 	}
 
 	live := states(d.mgr.List())
-	byHost := map[string]router.Route{}
+	byRoute := map[string]router.Route{}
 	routes := make([]router.Route, 0)
 
-	// add validates a route before it joins the table. A bad target or a host
-	// already claimed is a problem, not a reason to drop the whole table: the
-	// processes are already running by the time the table is rebuilt.
+	// add validates a route before it joins the table. A bad target or a
+	// host+path already claimed is a problem, not a reason to drop the whole
+	// table: the processes are already running by the time it is rebuilt.
 	add := func(r router.Route) {
 		host := router.NormalizeHost(r.Host)
 		target, err := url.Parse(strings.TrimSuffix(r.Target, "/"))
@@ -530,12 +530,13 @@ func (d *Daemon) rebuild() error {
 			problems = append(problems, fmt.Errorf("host %s: invalid target %q", r.Host, r.Target))
 			return
 		}
-		if first, taken := byHost[host]; taken {
-			problems = append(problems, fmt.Errorf("host %s is claimed by %s and %s", host, routeOwner(first), routeOwner(r)))
+		k := host + "\x00" + r.Path
+		if first, taken := byRoute[k]; taken {
+			problems = append(problems, fmt.Errorf("route %s%s is claimed by %s and %s", host, r.Path, routeOwner(first), routeOwner(r)))
 			return
 		}
 		r.Host = host
-		byHost[host] = r
+		byRoute[k] = r
 		routes = append(routes, r)
 	}
 
@@ -543,6 +544,10 @@ func (d *Daemon) rebuild() error {
 		p := store.Projects[id]
 		for _, wt := range worktreesFor(p) {
 			inst := d.instance(p, wt, live)
+			views := make(map[string]*ServiceView, len(inst.Services))
+			for i := range inst.Services {
+				views[inst.Services[i].ID] = &inst.Services[i]
+			}
 			var root *ServiceView
 			for i := range inst.Services {
 				sv := &inst.Services[i]
@@ -558,6 +563,34 @@ func (d *Daemon) rebuild() error {
 				})
 				if sv.Open && root == nil {
 					root = sv
+				}
+			}
+			// Path routes need both ends up: an owner without a target is not
+			// running, and a target without one is simply not started yet.
+			for _, s := range p.Services {
+				owner := views[s.ID]
+				if owner == nil || owner.Target == "" {
+					continue
+				}
+				for _, pr := range s.Routes {
+					target := views[pr.Service]
+					if target == nil || target.Target == "" {
+						continue
+					}
+					route := router.Route{
+						Host:        hostFor(s.ID, wt.Tag, p.ID),
+						Path:        pr.Path,
+						StripPrefix: pr.StripPrefix,
+						Target:      target.Target,
+						Project:     p.ID,
+						Service:     target.ID,
+						Worktree:    wt.Tag,
+					}
+					add(route)
+					if root != nil && root.ID == s.ID {
+						route.Host = hostFor("", wt.Tag, p.ID)
+						add(route)
+					}
 				}
 			}
 			if root != nil {

@@ -131,6 +131,8 @@ nothing.
 - `{port}` in `cmd` or `health` is replaced by the assigned port.
 - `needs` lists service or task ids that must run first.
 - Service and task ids match `^[a-z0-9][a-z0-9_-]{0,39}$`.
+- `routes` sends a path prefix on a service's host to another service:
+  `"routes": [{"path":"/api","service":"api","strip_prefix":true}]`.
 
 There is no tool to declare projects: edit the JSON.
 
