@@ -116,7 +116,7 @@ func usage() {
   localtrees bar      [--format plain|waybar|json]     salida para la barra
   localtrees mcp                                       servidor MCP por stdio
   localtrees mcp-config                                snippets para registrar el MCP
-  localtrees config   get port | set port N            puerto del proxy guardado
+  localtrees config   [--port N] get port | set port N  puerto del proxy guardado
   localtrees service  install|uninstall|status         autoarranque de usuario (Linux/macOS)
   localtrees doctor   [--json]                         chequea config, daemon y entorno
   localtrees serve    [--port N] [--bind 127.0.0.1]    el daemon
@@ -139,6 +139,7 @@ type common struct {
 	port         int
 	portExplicit bool
 	portResolved bool
+	portSource   string
 	fs           *flag.FlagSet
 	path         string
 	json         bool
@@ -251,13 +252,28 @@ func claimSocket(sock string, probe func(string) (client.Info, error)) error {
 		}
 		return err
 	}
-	if info, err := probe(sock); err == nil {
+	info, err := probe(sock)
+	if err == nil {
 		return fmt.Errorf("ya hay un daemon escuchando en %s (pid %d); usá ese o bajalo antes", sock, info.PID)
 	}
-	if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("no pude limpiar el socket %s: %w", sock, err)
+	if socketStale(err) {
+		if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("no pude limpiar el socket %s: %w", sock, err)
+		}
+		return nil
 	}
-	return nil
+	// A timeout or a malformed answer means something still holds the socket:
+	// it is not stale, so serve must not steal it.
+	return fmt.Errorf("el socket %s no responde pero algo contesta (%v); usá ese daemon o bajalo antes", sock, err)
+}
+
+// socketStale reports whether a failed probe proves the socket file is a
+// leftover. Only a refused connection or a vanished path do; anything else
+// (a timeout, a decode error) means a daemon may still be listening.
+func socketStale(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, os.ErrNotExist)
 }
 
 // ensureDaemon starts `localtrees serve` detached when nobody answers, so every
@@ -278,14 +294,7 @@ func ensureDaemon(c *common) (*client.Client, error) {
 		case actionReuse:
 			// Adopt the port the daemon already owns. With no settings file this
 			// is the migration that keeps an existing :80 install on :80.
-			if !c.portExplicit && info.Port > 0 && info.Port != c.port {
-				c.port = info.Port
-				if _, ok := readSettingsPort(); !ok {
-					if err := writeSettingsPort(info.Port); err != nil {
-						fmt.Fprintf(os.Stderr, "localtrees: no pude guardar el puerto %d: %v\n", info.Port, err)
-					}
-				}
-			}
+			adoptRunningPort(info, c, readSettingsPort, writeSettingsPort)
 			return cl, nil
 		case actionRestart:
 			var warning string

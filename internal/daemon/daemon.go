@@ -401,10 +401,14 @@ func (d *Daemon) waitReady(targets []upTarget, deadline time.Time) {
 		}
 	}
 
+	keys := make([]string, len(targets))
+	for i, t := range targets {
+		keys[i] = t.key
+	}
 	for {
 		now := time.Now()
 		live := make(map[string]string, len(targets))
-		for _, st := range d.mgr.List() {
+		for _, st := range d.mgr.Statuses(keys) {
 			live[st.Key] = st.State
 		}
 		pending := false
@@ -460,6 +464,10 @@ func (d *Daemon) downInstance(inst Instance) (string, error) {
 	if err := d.mgr.DownAll(key(inst.Project, inst.Worktree, "")); err != nil {
 		return "", err
 	}
+	// The processes are stopped, so this instance no longer uses the compose
+	// stack. Drop the claim before the later steps: if loading the config fails,
+	// the last remaining instance's Down must still be able to stop the stack.
+	d.removeDockerUser(inst.Project, inst.Worktree)
 
 	notice := ""
 	store, _, err := config.LoadDir(d.cfgDir)
@@ -480,10 +488,6 @@ func (d *Daemon) downInstance(inst Instance) (string, error) {
 			}
 		}
 	}
-	// Only a successful stop clears this instance's claim; an early error
-	// keeps it registered so a later Down of another instance still sees the
-	// shared compose stack in use.
-	d.removeDockerUser(inst.Project, inst.Worktree)
 	return notice, d.rebuild()
 }
 
@@ -584,6 +588,9 @@ func (d *Daemon) rebuild() error {
 				for _, pr := range s.Routes {
 					target := views[pr.Service]
 					if target == nil || target.Target == "" {
+						problems = append(problems, fmt.Errorf(
+							"path %s%s → %s is not running",
+							hostFor(s.ID, wt.Tag, p.ID), pr.Path, pr.Service))
 						continue
 					}
 					route := router.Route{

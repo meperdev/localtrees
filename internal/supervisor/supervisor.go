@@ -334,6 +334,33 @@ func (m *Manager) List() []Status {
 	return out
 }
 
+// Statuses returns the status of the given keys, probing only those. Unknown
+// keys are omitted. Like List, the health probes run outside the lock and in
+// parallel, so one slow backend delays one poll and never blocks Up or Down.
+func (m *Manager) Statuses(keys []string) []Status {
+	m.mu.Lock()
+	snaps := make([]snap, 0, len(keys))
+	for _, k := range keys {
+		if p, ok := m.procs[k]; ok {
+			snaps = append(snaps, p.snap())
+		}
+	}
+	m.mu.Unlock()
+
+	out := make([]Status, len(snaps))
+	var wg sync.WaitGroup
+	wg.Add(len(snaps))
+	for i := range snaps {
+		i := i
+		go func() {
+			defer wg.Done()
+			out[i] = snaps[i].status()
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
 // LogPath returns the log file of a running key.
 func (m *Manager) LogPath(key string) (string, bool) {
 	m.mu.Lock()

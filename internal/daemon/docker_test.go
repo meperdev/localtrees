@@ -277,9 +277,10 @@ func TestProbeCacheExpires(t *testing.T) {
 	}
 }
 
-// A Down that fails before stopping must keep the instance registered: the
-// other instance's later Down still sees the shared compose stack in use.
-func TestDownKeepsDockerUserWhenStopFails(t *testing.T) {
+// Once the supervisor processes are stopped the instance no longer uses the
+// compose stack, so its claim is dropped even when the later config load fails.
+// The last remaining user's Down can then stop the shared stack.
+func TestDownDropsClaimWhenConfigLoadFailsAfterStop(t *testing.T) {
 	logPath := fakeDocker(t)
 	proj := t.TempDir()
 	cfg := t.TempDir()
@@ -316,10 +317,10 @@ func TestDownKeepsDockerUserWhenStopFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("down B: %v", err)
 	}
-	if notice == "" {
-		t.Fatal("down B stopped compose although A is still registered")
+	if notice != "" {
+		t.Fatalf("down B kept docker (%q); A no longer uses the stack", notice)
 	}
-	if got := countCalls(t, logPath, " down"); got != 0 {
-		t.Fatalf("compose down = %d, want 0 while A stays registered", got)
+	if got := countCalls(t, logPath, " down"); got != 1 {
+		t.Fatalf("compose down = %d, want 1 after A's claim was dropped", got)
 	}
 }

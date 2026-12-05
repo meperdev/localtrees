@@ -17,43 +17,110 @@ func TestResolvePort(t *testing.T) {
 		return func() (int, bool) { return port, ok }
 	}
 	cases := []struct {
-		name     string
-		flagSet  bool
-		flagPort int
-		env      string
-		settings func() (int, bool)
-		want     int
-		explicit bool
-		wantErr  bool
+		name       string
+		flagSet    bool
+		flagPort   int
+		env        string
+		settings   func() (int, bool)
+		want       int
+		explicit   bool
+		wantSource string
+		wantErr    bool
 	}{
-		{name: "flag wins", flagSet: true, flagPort: 9000, env: "8080", settings: stored(7070, true), want: 9000, explicit: true},
+		{name: "flag wins", flagSet: true, flagPort: 9000, env: "8080", settings: stored(7070, true), want: 9000, explicit: true, wantSource: "flag"},
 		{name: "explicit port zero is an error", flagSet: true, flagPort: 0, env: "8080", settings: stored(7070, true), wantErr: true},
 		{name: "explicit port over max is an error", flagSet: true, flagPort: 70000, wantErr: true},
 		{name: "explicit negative port is an error", flagSet: true, flagPort: -1, wantErr: true},
-		{name: "env wins over settings", env: "8080", settings: stored(7070, true), want: 8080, explicit: true},
-		{name: "invalid env ignored", env: "0", settings: stored(7070, true), want: 7070, explicit: true},
-		{name: "non numeric env ignored", env: "abc", settings: stored(7070, true), want: 7070, explicit: true},
-		{name: "settings used", settings: stored(9090, true), want: 9090, explicit: true},
-		{name: "invalid settings ignored", settings: stored(70000, true), want: 7080, explicit: false},
-		{name: "default", want: 7080, explicit: false},
+		{name: "env wins over settings", env: "8080", settings: stored(7070, true), want: 8080, explicit: true, wantSource: "env"},
+		{name: "invalid env ignored", env: "0", settings: stored(7070, true), want: 7070, explicit: true, wantSource: "settings"},
+		{name: "non numeric env ignored", env: "abc", settings: stored(7070, true), want: 7070, explicit: true, wantSource: "settings"},
+		{name: "settings used", settings: stored(9090, true), want: 9090, explicit: true, wantSource: "settings"},
+		{name: "invalid settings ignored", settings: stored(70000, true), want: 7080, explicit: false, wantSource: "default"},
+		{name: "default", want: 7080, explicit: false, wantSource: "default"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, explicit, err := resolvePort(tc.flagSet, tc.flagPort, tc.env, tc.settings)
+			got, explicit, source, err := resolvePort(tc.flagSet, tc.flagPort, tc.env, tc.settings)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("resolvePort = (%d, %v, nil), want an out-of-range error", got, explicit)
+					t.Fatalf("resolvePort = (%d, %v, %q, nil), want an out-of-range error", got, explicit, source)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("resolvePort returned %v, want nil", err)
 			}
-			if got != tc.want || explicit != tc.explicit {
-				t.Fatalf("resolvePort = (%d, %v), want (%d, %v)", got, explicit, tc.want, tc.explicit)
+			if got != tc.want || explicit != tc.explicit || source != tc.wantSource {
+				t.Fatalf("resolvePort = (%d, %v, %q), want (%d, %v, %q)", got, explicit, source, tc.want, tc.explicit, tc.wantSource)
 			}
 		})
 	}
+}
+
+// `config get port` prints the saved setting on the first line and, only when a
+// flag or LOCALTREES_PORT overrides it, the effective port and source on a
+// second line. Without a setting it says so explicitly instead of pretending
+// 7080 was stored.
+func TestConfigGetPortShowsSavedAndEffective(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("LOCALTREES_PORT", "")
+
+	out := captureStdout(t, func() {
+		if err := cmdConfig([]string{"get", "port"}); err != nil {
+			t.Fatalf("config get port: %v", err)
+		}
+	})
+	if out != "sin configurar (default 7080)\n" {
+		t.Fatalf("config get port without a setting = %q, want the explicit default", out)
+	}
+
+	if err := writeSettingsPort(8083); err != nil {
+		t.Fatalf("writeSettingsPort: %v", err)
+	}
+	out = captureStdout(t, func() {
+		if err := cmdConfig([]string{"get", "port"}); err != nil {
+			t.Fatalf("config get port: %v", err)
+		}
+	})
+	if out != "8083\n" {
+		t.Fatalf("config get port = %q, want just the saved setting", out)
+	}
+
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := writeSettingsPort(8083); err != nil {
+			t.Fatalf("writeSettingsPort: %v", err)
+		}
+		t.Setenv("LOCALTREES_PORT", "9090")
+		out := captureStdout(t, func() {
+			if err := cmdConfig([]string{"get", "port"}); err != nil {
+				t.Fatalf("config get port: %v", err)
+			}
+		})
+		for _, want := range []string{"8083\n", "efectivo 9090", "fuente: env"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output = %q, want it to contain %q", out, want)
+			}
+		}
+	})
+
+	t.Run("flag override", func(t *testing.T) {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		if err := writeSettingsPort(8083); err != nil {
+			t.Fatalf("writeSettingsPort: %v", err)
+		}
+		t.Setenv("LOCALTREES_PORT", "")
+		out := captureStdout(t, func() {
+			if err := cmdConfig([]string{"--port", "9091", "get", "port"}); err != nil {
+				t.Fatalf("config get port: %v", err)
+			}
+		})
+		for _, want := range []string{"8083\n", "efectivo 9091", "fuente: flag"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output = %q, want it to contain %q", out, want)
+			}
+		}
+	})
 }
 
 // The settings file lives outside the project config dir so it never collides

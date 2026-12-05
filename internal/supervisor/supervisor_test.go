@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -332,6 +333,61 @@ func TestListProbesOutsideLockAndInParallel(t *testing.T) {
 	}
 	<-done
 	t.Cleanup(func() { _ = m.Down("p//other") })
+}
+
+// Statuses is the targeted counterpart of List: it probes only the requested
+// keys, outside the lock and in parallel. A slow service outside the request is
+// never probed, and the request's own probes do not run one after another.
+func TestStatusesProbesOnlyRequestedKeys(t *testing.T) {
+	m, _, _ := newManager(t)
+	work := t.TempDir()
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Second)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slow.Close()
+	var otherHits int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&otherHits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+
+	keys := []string{"p//s0", "p//s1", "p//s2"}
+	for _, k := range keys {
+		if _, err := m.Up(Spec{Key: k, Project: "p", Service: "s", Cmd: "sleep 30", Dir: work, HealthURL: slow.URL}); err != nil {
+			t.Fatalf("Up %s: %v", k, err)
+		}
+	}
+	if _, err := m.Up(Spec{Key: "p//other", Project: "p", Service: "other", Cmd: "sleep 30", Dir: work, HealthURL: other.URL}); err != nil {
+		t.Fatalf("Up other: %v", err)
+	}
+	t.Cleanup(func() { _ = m.DownAll("p//") })
+
+	before := atomic.LoadInt32(&otherHits)
+	start := time.Now()
+	got := m.Statuses(keys)
+	elapsed := time.Since(start)
+
+	if len(got) != len(keys) {
+		t.Fatalf("Statuses returned %d statuses, want %d", len(got), len(keys))
+	}
+	seen := make(map[string]bool, len(got))
+	for _, st := range got {
+		seen[st.Key] = true
+	}
+	for _, k := range keys {
+		if !seen[k] {
+			t.Errorf("Statuses omitted requested key %s", k)
+		}
+	}
+	if atomic.LoadInt32(&otherHits) != before {
+		t.Fatal("Statuses probed a key outside the request")
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("Statuses took %s; probes ran serially", elapsed)
+	}
 }
 
 func TestListIsSortedByKey(t *testing.T) {

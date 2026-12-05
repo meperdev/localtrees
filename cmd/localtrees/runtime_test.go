@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -222,9 +225,10 @@ func TestRestartBindKeepsOnlyLoopback(t *testing.T) {
 	}
 }
 
+// Port 0 lets the kernel pick a free port under the listener instead of
+// releasing a probe port first, which is the TOCTOU window the old tests had.
 func TestListenProxySingleListenerForExplicitBind(t *testing.T) {
-	port := freeLoopbackPort(t)
-	lns, err := listenProxy("127.0.0.1", port, false)
+	lns, err := listenProxy("127.0.0.1", 0, false)
 	if err != nil {
 		t.Fatalf("listenProxy: %v", err)
 	}
@@ -232,14 +236,16 @@ func TestListenProxySingleListenerForExplicitBind(t *testing.T) {
 	if len(lns) != 1 {
 		t.Fatalf("listeners = %d, want 1 for an explicit bind", len(lns))
 	}
+	if port := lns[0].Addr().(*net.TCPAddr).Port; port == 0 {
+		t.Fatal("explicit bind did not get an assigned port")
+	}
 }
 
 func TestListenProxyDualStackForDefaultBind(t *testing.T) {
 	if !ipv6LoopbackAvailable() {
 		t.Skip("::1 is not available on this host")
 	}
-	port := freeLoopbackPort(t)
-	lns, err := listenProxy("127.0.0.1", port, true)
+	lns, err := listenProxy("127.0.0.1", 0, true)
 	if err != nil {
 		t.Fatalf("listenProxy: %v", err)
 	}
@@ -247,16 +253,11 @@ func TestListenProxyDualStackForDefaultBind(t *testing.T) {
 	if len(lns) != 2 {
 		t.Fatalf("listeners = %d, want 2 for the default bind", len(lns))
 	}
-}
-
-func freeLoopbackPort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("free port: %v", err)
+	v4 := lns[0].Addr().(*net.TCPAddr).Port
+	v6 := lns[1].Addr().(*net.TCPAddr).Port
+	if v4 == 0 || v4 != v6 {
+		t.Fatalf("dual-stack ports = (%d, %d), want one assigned port shared by both", v4, v6)
 	}
-	defer ln.Close()
-	return ln.Addr().(*net.TCPAddr).Port
 }
 
 func ipv6LoopbackAvailable() bool {
@@ -308,21 +309,64 @@ func TestClaimSocketRefusesLiveDaemon(t *testing.T) {
 	}
 }
 
-// A socket file nobody answers on is stale: remove it so serve can bind.
+// A socket file nobody answers on is stale: remove it so serve can bind. Only
+// a refused connection or a vanished path means stale; a timeout or a decode
+// error means something is still listening.
 func TestClaimSocketRemovesStaleFile(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "localtreesd.sock")
-	if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
-		t.Fatalf("seed stale socket file: %v", err)
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"econnrefused", fmt.Errorf("dial unix: %w", syscall.ECONNREFUSED)},
+		{"enoent", fmt.Errorf("dial unix: %w", syscall.ENOENT)},
 	}
-	probe := func(string) (client.Info, error) {
-		return client.Info{}, errors.New("connection refused")
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := filepath.Join(t.TempDir(), "localtreesd.sock")
+			if err := os.WriteFile(sock, []byte("stale"), 0o600); err != nil {
+				t.Fatalf("seed stale socket file: %v", err)
+			}
+			probe := func(string) (client.Info, error) {
+				return client.Info{}, tc.err
+			}
 
-	if err := claimSocket(sock, probe); err != nil {
-		t.Fatalf("claimSocket(stale) = %v, want nil", err)
+			if err := claimSocket(sock, probe); err != nil {
+				t.Fatalf("claimSocket(stale) = %v, want nil", err)
+			}
+			if _, err := os.Stat(sock); !os.IsNotExist(err) {
+				t.Fatalf("stale socket still present (stat err = %v)", err)
+			}
+		})
 	}
-	if _, err := os.Stat(sock); !os.IsNotExist(err) {
-		t.Fatalf("stale socket still present (stat err = %v)", err)
+}
+
+// A probe that times out or returns an answer that does not decode is not a
+// dead socket: something holds it, so serve must not unlink it.
+func TestClaimSocketRefusesUncertainProbe(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"timeout", context.DeadlineExceeded},
+		{"decode error", errors.New("invalid character 'x' looking for beginning of value")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := filepath.Join(t.TempDir(), "localtreesd.sock")
+			if err := os.WriteFile(sock, []byte("held"), 0o600); err != nil {
+				t.Fatalf("seed socket file: %v", err)
+			}
+			probe := func(string) (client.Info, error) {
+				return client.Info{}, tc.err
+			}
+
+			if err := claimSocket(sock, probe); err == nil {
+				t.Fatal("claimSocket removed a socket that still answers")
+			}
+			if _, err := os.Stat(sock); err != nil {
+				t.Fatalf("claimSocket removed the held socket: %v", err)
+			}
+		})
 	}
 }
 
@@ -341,6 +385,99 @@ func TestClaimSocketMissingFile(t *testing.T) {
 	if called {
 		t.Fatal("claimSocket probed a socket that does not exist")
 	}
+}
+
+// adoptRunningPort is the :80 migration: a client that asked for no port takes
+// the one the running daemon owns and persists it exactly once, unless a
+// setting already exists or the port was explicit.
+func TestAdoptRunningPort(t *testing.T) {
+	running := client.Info{OK: true, Port: 80}
+
+	t.Run("no setting adopts and persists once", func(t *testing.T) {
+		c := &common{port: 7080}
+		reads, writes := 0, 0
+		written := 0
+		read := func() (int, bool) { reads++; return 0, false }
+		write := func(port int) error { writes++; written = port; return nil }
+
+		adoptRunningPort(running, c, read, write)
+		if c.port != 80 {
+			t.Fatalf("port = %d, want the daemon's 80", c.port)
+		}
+		if reads != 1 || writes != 1 || written != 80 {
+			t.Fatalf("reads = %d, writes = %d, written = %d; want one read and one write of 80", reads, writes, written)
+		}
+	})
+
+	t.Run("existing setting is not overwritten", func(t *testing.T) {
+		c := &common{port: 7080}
+		writes := 0
+		read := func() (int, bool) { return 8080, true }
+		write := func(int) error { writes++; return nil }
+
+		adoptRunningPort(running, c, read, write)
+		if c.port != 80 {
+			t.Fatalf("port = %d, want the adopted 80", c.port)
+		}
+		if writes != 0 {
+			t.Fatalf("writes = %d, want none: the setting already exists", writes)
+		}
+	})
+
+	t.Run("explicit port is never adopted", func(t *testing.T) {
+		c := &common{port: 9000, portExplicit: true}
+		reads, writes := 0, 0
+		read := func() (int, bool) { reads++; return 0, false }
+		write := func(int) error { writes++; return nil }
+
+		adoptRunningPort(running, c, read, write)
+		if c.port != 9000 || reads != 0 || writes != 0 {
+			t.Fatalf("explicit port changed: port=%d reads=%d writes=%d", c.port, reads, writes)
+		}
+	})
+}
+
+// runtimeDirProblem is the one read-only policy secureDir and doctor share.
+// A permissive mode is fixable; a symlink is not.
+func TestRuntimeDirProblem(t *testing.T) {
+	t.Run("permissive dir is fixable", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		problem, fixable := runtimeDirProblem(dir)
+		if problem == "" || !fixable {
+			t.Fatalf("runtimeDirProblem = (%q, %v), want a fixable problem", problem, fixable)
+		}
+		if !strings.Contains(problem, "0700") {
+			t.Errorf("problem does not name the required mode: %s", problem)
+		}
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if fi.Mode().Perm() != 0o755 {
+			t.Fatalf("runtimeDirProblem changed the dir to %o", fi.Mode().Perm())
+		}
+	})
+
+	t.Run("symlink is not fixable", func(t *testing.T) {
+		link := filepath.Join(t.TempDir(), "runtime-link")
+		if err := os.Symlink(t.TempDir(), link); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		problem, fixable := runtimeDirProblem(link)
+		if problem == "" || fixable {
+			t.Fatalf("runtimeDirProblem(symlink) = (%q, %v), want a non-fixable problem", problem, fixable)
+		}
+	})
+
+	t.Run("missing dir is not a problem", func(t *testing.T) {
+		problem, fixable := runtimeDirProblem(filepath.Join(t.TempDir(), "not-yet"))
+		if problem != "" || fixable {
+			t.Fatalf("runtimeDirProblem(missing) = (%q, %v), want none", problem, fixable)
+		}
+	})
 }
 
 // The production probe must give up within its 500 ms budget on a socket that

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The systemd unit is a generated artifact: compare the exact text so a stray
@@ -244,7 +247,7 @@ func TestServiceStatusLinuxReportsPresenceAndSystemctl(t *testing.T) {
 	var calls []string
 	oldLookup, oldRun := serviceCommandLookup, serviceCommandRun
 	serviceCommandLookup = func(string) (string, error) { return "/usr/bin/systemctl", nil }
-	serviceCommandRun = func(name string, args ...string) (string, error) {
+	serviceCommandRun = func(_ context.Context, name string, args ...string) (string, error) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		switch args[2] {
 		case "is-enabled":
@@ -274,7 +277,7 @@ func TestServiceStatusWithoutSystemctlOnlyReportsPresence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "localtrees.service")
 	oldLookup, oldRun := serviceCommandLookup, serviceCommandRun
 	serviceCommandLookup = func(string) (string, error) { return "", os.ErrNotExist }
-	serviceCommandRun = func(string, ...string) (string, error) {
+	serviceCommandRun = func(context.Context, string, ...string) (string, error) {
 		t.Fatal("systemctl ran without being available")
 		return "", nil
 	}
@@ -287,5 +290,67 @@ func TestServiceStatusWithoutSystemctlOnlyReportsPresence(t *testing.T) {
 	})
 	if !strings.Contains(out, "no instalado") || !strings.Contains(out, "presencia") {
 		t.Errorf("status does not report file presence explicitly: %s", out)
+	}
+}
+
+// A hung systemctl must not hang `service status`: each probe is bounded and a
+// timeout prints the presence line plus an explicit message, still exiting 0.
+func TestServiceStatusSystemctlTimeout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "localtrees.service")
+	if err := os.WriteFile(path, []byte("unit"), 0o644); err != nil {
+		t.Fatalf("write unit: %v", err)
+	}
+	oldLookup, oldRun, oldTimeout := serviceCommandLookup, serviceCommandRun, serviceProbeTimeout
+	serviceCommandLookup = func(string) (string, error) { return "/usr/bin/systemctl", nil }
+	serviceProbeTimeout = 50 * time.Millisecond
+	serviceCommandRun = func(ctx context.Context, _ string, _ ...string) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	t.Cleanup(func() {
+		serviceCommandLookup, serviceCommandRun, serviceProbeTimeout = oldLookup, oldRun, oldTimeout
+	})
+
+	start := time.Now()
+	out := captureStdout(t, func() {
+		if err := printServiceStatus(path, "linux"); err != nil {
+			t.Fatalf("status: %v", err)
+		}
+	})
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("status took %s with a 50ms probe timeout", elapsed)
+	}
+	for _, want := range []string{"presencia", "systemctl no respondió"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not contain %q: %s", want, out)
+		}
+	}
+}
+
+// A failing disable command keeps the unit file so the user can retry: removing
+// it anyway would leave systemd pointing at a file that no longer exists.
+func TestServiceLinuxUninstallNowKeepsFileWhenDisableFails(t *testing.T) {
+	home := t.TempDir()
+	xdg := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	if err := serviceLinux("install", "/opt/localtrees", "/cfg", false); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	path := systemdUserUnitPath(xdg, home)
+
+	old := serviceExec
+	serviceExec = func(string) error { return errors.New("systemctl failed") }
+	t.Cleanup(func() { serviceExec = old })
+
+	var err error
+	_ = captureStdout(t, func() {
+		err = serviceLinux("uninstall", "/opt/localtrees", "/cfg", true)
+	})
+	if err == nil {
+		t.Fatal("uninstall returned nil after the disable command failed")
+	}
+	if _, statErr := os.Stat(path); statErr != nil {
+		t.Fatalf("unit was removed after a failed disable: %v", statErr)
 	}
 }

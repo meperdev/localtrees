@@ -91,6 +91,34 @@ func TestRootHostGetsPathRoutes(t *testing.T) {
 	}
 }
 
+// A path route whose target service is down must be reported: falling through
+// silently hides a declared route that will never work.
+func TestPathRouteTargetDownIsAProblem(t *testing.T) {
+	web := pathBackend(t, "web")
+	proj := t.TempDir()
+	cfg := t.TempDir()
+	body := fmt.Sprintf(`{"name":"P","dir":%q,"services":[
+		{"id":"web","url":%q,"open":true,"routes":[{"path":"/api","service":"api"}]},
+		{"id":"api"}]}`, proj, web.URL)
+	if err := os.WriteFile(filepath.Join(cfg, "p.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	d := New(cfg, 7080, t.TempDir())
+	t.Cleanup(d.Close)
+	if err := d.Rebuild(); err != nil {
+		t.Fatalf("Rebuild: %v", err)
+	}
+
+	const want = "path web.p.localhost/api → api is not running"
+	for _, problem := range d.Problems() {
+		if strings.Contains(problem, want) {
+			return
+		}
+	}
+	t.Fatalf("Problems() did not report %q: %v", want, d.Problems())
+}
+
 // Two services that slug to the same host and declare the same path: the first
 // route wins and the second is reported, never silently dropped.
 func TestPathRouteConflictIsAProblem(t *testing.T) {

@@ -57,7 +57,11 @@ type doctorEnv struct {
 
 // cmdDoctor prints one Spanish line per check, or the JSON array with --json.
 // It exits 1 when any check fails, so a script can gate on it.
-func cmdDoctor(args []string) error {
+func cmdDoctor(args []string) error { return runDoctorCmd(args, newDoctorEnv) }
+
+// runDoctorCmd is the testable command boundary: makeEnv injects the whole
+// environment so a test never reads the real paths, socket or resolver.
+func runDoctorCmd(args []string, makeEnv func(*common, int, string) doctorEnv) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	var c common
 	addCommon(fs, &c)
@@ -68,7 +72,7 @@ func cmdDoctor(args []string) error {
 	if err != nil {
 		return err
 	}
-	checks := runDoctor(newDoctorEnv(&c, port, doctorPortSource(&c)))
+	checks := runDoctor(makeEnv(&c, port, c.portSource))
 
 	if c.json {
 		if err := encode(checks); err != nil {
@@ -81,31 +85,6 @@ func cmdDoctor(args []string) error {
 		return exitCode(1)
 	}
 	return nil
-}
-
-// doctorPortSource names where the effective port came from, for display only.
-// It mirrors resolvePort's precedence without repeating its diagnostics.
-func doctorPortSource(c *common) string {
-	flagSet := false
-	if c.fs != nil {
-		c.fs.Visit(func(f *flag.Flag) {
-			if f.Name == "port" {
-				flagSet = true
-			}
-		})
-	}
-	if flagSet {
-		return "flag"
-	}
-	if raw := os.Getenv("LOCALTREES_PORT"); raw != "" {
-		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && validPort(n) {
-			return "env"
-		}
-	}
-	if _, ok := readSettingsPort(); ok {
-		return "settings"
-	}
-	return "default"
 }
 
 func newDoctorEnv(c *common, port int, source string) doctorEnv {
@@ -153,12 +132,12 @@ func newDoctorEnv(c *common, port int, source string) doctorEnv {
 }
 
 func runDoctor(env doctorEnv) []doctorCheck {
-	daemon, running := checkDaemon(env)
+	daemon, running, info := checkDaemon(env)
 	return []doctorCheck{
 		checkConfig(env),
 		checkRuntime(env),
 		daemon,
-		checkPort(env, running),
+		checkPort(env, running, info),
 		checkLocalhost(env),
 		checkDocker(env),
 		doctorPlatform(env),
@@ -252,15 +231,15 @@ func checkRuntime(env doctorEnv) doctorCheck {
 	var issues []string
 	warn := ""
 
-	fi, err := env.lstat(env.runtimeDir)
+	_, err := env.lstat(env.runtimeDir)
 	switch {
 	case err != nil && os.IsNotExist(err):
 		warn = fmt.Sprintf("%s no existe todavía; se crea al arrancar el daemon", env.runtimeDir)
 	case err != nil:
 		issues = append(issues, fmt.Sprintf("no pude leer %s: %v", env.runtimeDir, err))
 	default:
-		if err := inspectRuntimeDir(env.runtimeDir, fi); err != nil {
-			issues = append(issues, err.Error())
+		if problem, _ := runtimeDirProblem(env.runtimeDir); problem != "" {
+			issues = append(issues, problem)
 		}
 	}
 	if err := checkSocketPath(env.socketPath); err != nil {
@@ -283,35 +262,14 @@ func checkRuntime(env doctorEnv) doctorCheck {
 	return c
 }
 
-// inspectRuntimeDir repeats secureDir's checks without changing anything: a
-// symlink, a foreign owner or a group/world-accessible mode is a failure the
-// user has to fix. Ownership comes from the platform-specific fileOwner.
-func inspectRuntimeDir(path string, fi os.FileInfo) error {
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%s es un symlink; secureDir lo rechaza", path)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("%s no es un directorio", path)
-	}
-	if uid, ok := fileOwner(fi); ok {
-		if self := os.Getuid(); self >= 0 && uid != self {
-			return fmt.Errorf("%s pertenece a uid %d, no a %d", path, uid, self)
-		}
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("%s tiene permisos %04o; no debe ser accesible por grupo u otros (secureDir lo deja en 0700)", path, fi.Mode().Perm())
-	}
-	return nil
-}
-
-func checkDaemon(env doctorEnv) (doctorCheck, bool) {
+func checkDaemon(env doctorEnv) (doctorCheck, bool, client.Info) {
 	c := doctorCheck{Check: "daemon"}
 	info, err := env.info()
 	if err != nil {
 		c.Status = doctorWarn
 		c.Detail = fmt.Sprintf("no responde en %s", env.socketPath)
 		c.Next = "localtrees up"
-		return c, false
+		return c, false, client.Info{}
 	}
 	started := info.StartedAt
 	if started == "" {
@@ -326,30 +284,54 @@ func checkDaemon(env doctorEnv) (doctorCheck, bool) {
 			c.Detail += "; el daemon no escucha en ::1; reinicialo para que tome el listener IPv6"
 		}
 	}
-	return c, true
+	return c, true, info
 }
 
-func checkPort(env doctorEnv, daemonRunning bool) doctorCheck {
+func checkPort(env doctorEnv, daemonRunning bool, info client.Info) doctorCheck {
 	c := doctorCheck{Check: "port"}
 	source := env.portSource
 	if source == "" {
 		source = "default"
 	}
 	if daemonRunning {
+		if info.Port > 0 && info.Port != env.port {
+			c.Status = doctorWarn
+			c.Detail = fmt.Sprintf("el daemon corre en :%d pero el puerto configurado es :%d; reinicialo para aplicar", info.Port, env.port)
+			return c
+		}
 		c.Status = doctorOK
 		c.Detail = fmt.Sprintf("puerto %d (fuente: %s); el daemon lo ocupa", env.port, source)
 		return c
 	}
 
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(env.port))
-	ln, err := env.listen("tcp4", addr)
+	// No daemon: probe both loopback families, because the daemon listens on
+	// both. The first busy family is the one to name; an unavailable IPv6 stack
+	// is skipped instead of reported as a failure.
+	if fail, _ := probePortFamily(env, "tcp4", "127.0.0.1", "IPv4"); fail != nil {
+		return *fail
+	}
+	if fail, skip := probePortFamily(env, "tcp6", "::1", "IPv6"); fail != nil && !skip {
+		return *fail
+	}
+	c.Status = doctorOK
+	c.Detail = fmt.Sprintf("puerto %d libre (fuente: %s)", env.port, source)
+	return c
+}
+
+// probePortFamily opens one loopback family's port and closes it immediately.
+// It returns a failing check for a busy or unopenable port, and skip=true when
+// the family does not exist on this host (EAFNOSUPPORT/EADDRNOTAVAIL).
+func probePortFamily(env doctorEnv, network, host, family string) (fail *doctorCheck, skip bool) {
+	addr := net.JoinHostPort(host, strconv.Itoa(env.port))
+	ln, err := env.listen(network, addr)
 	if err == nil {
 		_ = ln.Close()
-		c.Status = doctorOK
-		c.Detail = fmt.Sprintf("puerto %d libre (fuente: %s)", env.port, source)
-		return c
+		return nil, false
 	}
-
+	if network == "tcp6" && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EADDRNOTAVAIL)) {
+		return nil, true
+	}
+	c := doctorCheck{Check: "port"}
 	switch {
 	case errors.Is(err, os.ErrPermission):
 		c.Status = doctorFail
@@ -363,13 +345,13 @@ func checkPort(env doctorEnv, daemonRunning bool) doctorCheck {
 		c.Next = "corré el comando sysctl (solo lo imprime doctor) y volvé a probar"
 	case errors.Is(err, syscall.EADDRINUSE):
 		c.Status = doctorFail
-		c.Detail = fmt.Sprintf("el puerto %d ya está en uso", env.port)
+		c.Detail = fmt.Sprintf("el puerto %d ya está en uso en %s", env.port, family)
 		c.Next = "elegí otro puerto con localtrees config set port N"
 	default:
 		c.Status = doctorFail
 		c.Detail = fmt.Sprintf("no pude abrir %s: %v", addr, err)
 	}
-	return c
+	return &c, false
 }
 
 func checkLocalhost(env doctorEnv) doctorCheck {

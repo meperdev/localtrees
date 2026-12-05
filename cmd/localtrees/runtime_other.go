@@ -17,10 +17,23 @@ func platformSupported() bool { return false }
 func userID() int { return 0 }
 
 // secureDir keeps the shared code compiling. serve exits with the WSL2 hint
-// before it gets here.
+// before it gets here, but the policy is the same as unix.
 func secureDir(path string) error {
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return err
+	if _, err := os.Lstat(path); err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			return err
+		}
+		return os.Chmod(path, 0o700)
+	}
+	problem, fixable := runtimeDirProblem(path)
+	if problem == "" {
+		return nil
+	}
+	if !fixable {
+		return errors.New(problem)
 	}
 	return os.Chmod(path, 0o700)
 }

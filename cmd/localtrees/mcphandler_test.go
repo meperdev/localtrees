@@ -428,3 +428,58 @@ func TestRoutesEnvelopeCarriesDaemonIdentity(t *testing.T) {
 		t.Errorf("daemon identity = %+v, want pid/port/started_at", body.Daemon)
 	}
 }
+
+// Health is auxiliary: when it fails but routes and problems answer, the
+// envelope must still carry the table with a zero daemon view, not an error.
+func TestRoutesEnvelopeSurvivesHealthFailure(t *testing.T) {
+	dir, err := os.MkdirTemp("", "lt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "m.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/routes", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[{"host":"api.p.localhost","path":"/api","project":"p","service":"api","target":"http://127.0.0.1:3004"}]`))
+	})
+	mux.HandleFunc("GET /api/problems", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`["path web.p.localhost/api → api is not running"]`))
+	})
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	h := &mcpHandler{ensure: func() (*client.Client, error) { return client.New(sock), nil }}
+	got := h.handle(context.Background(), "localtrees_routes", map[string]any{})
+	if got.IsError {
+		t.Fatalf("routes failed when only health is broken: %s", got.Text)
+	}
+	var body struct {
+		Routes   []map[string]any `json:"routes"`
+		Problems []string         `json:"problems"`
+		Daemon   struct {
+			PID       int    `json:"pid"`
+			Port      int    `json:"port"`
+			StartedAt string `json:"started_at"`
+		} `json:"daemon"`
+	}
+	if err := json.Unmarshal([]byte(got.Text), &body); err != nil {
+		t.Fatalf("decode %q: %v", got.Text, err)
+	}
+	if len(body.Routes) != 1 || body.Routes[0]["host"] != "api.p.localhost" {
+		t.Errorf("routes = %v, want the live table", body.Routes)
+	}
+	if len(body.Problems) != 1 {
+		t.Errorf("problems = %v, want the rebuild problem", body.Problems)
+	}
+	if body.Daemon.PID != 0 || body.Daemon.Port != 0 || body.Daemon.StartedAt != "" {
+		t.Errorf("daemon view = %+v, want the zero identity when health fails", body.Daemon)
+	}
+}

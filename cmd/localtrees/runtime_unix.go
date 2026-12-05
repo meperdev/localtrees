@@ -3,7 +3,7 @@
 package main
 
 import (
-	"fmt"
+	"errors"
 	"net"
 	"os"
 	"syscall"
@@ -20,8 +20,7 @@ func userID() int { return os.Getuid() }
 // existing one: it must be a directory owned by this uid, not a symlink, and
 // world-accessible bits are removed.
 func secureDir(path string) error {
-	fi, err := os.Lstat(path)
-	if err != nil {
+	if _, err := os.Lstat(path); err != nil {
 		if !os.IsNotExist(err) {
 			return err
 		}
@@ -31,21 +30,14 @@ func secureDir(path string) error {
 		// MkdirAll honours the umask; force the mode the caller asked for.
 		return os.Chmod(path, 0o700)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("runtime dir %s is a symlink; refusing to use it", path)
+	problem, fixable := runtimeDirProblem(path)
+	if problem == "" {
+		return nil
 	}
-	if !fi.IsDir() {
-		return fmt.Errorf("runtime dir %s is not a directory", path)
+	if !fixable {
+		return errors.New(problem)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("runtime dir %s is owned by uid %d, not %d", path, st.Uid, os.Getuid())
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(path, 0o700); err != nil {
-			return err
-		}
-	}
-	return nil
+	return os.Chmod(path, 0o700)
 }
 
 // listenUnix creates the unix socket with a restrictive umask, so the file is

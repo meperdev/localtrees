@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // serviceGOOS is the platform the service subcommand acts on. It is a variable
@@ -80,12 +82,17 @@ var serviceExec = func(cmdline string) error {
 	return cmd.Run()
 }
 
+// serviceProbeTimeout bounds each read-only status probe: a hung systemctl or
+// launchctl must never hang `service status`. It is a variable so a test can
+// shrink it instead of waiting three seconds.
+var serviceProbeTimeout = 3 * time.Second
+
 // serviceCommandLookup and serviceCommandRun isolate the read-only status
 // probes. Linux tests inject both so they never execute systemctl.
 var (
 	serviceCommandLookup = exec.LookPath
-	serviceCommandRun    = func(name string, args ...string) (string, error) {
-		out, err := exec.Command(name, args...).CombinedOutput()
+	serviceCommandRun    = func(ctx context.Context, name string, args ...string) (string, error) {
+		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 		return string(out), err
 	}
 )
@@ -216,7 +223,13 @@ func printServiceStatus(path, goos string) error {
 }
 
 func printSystemctlStatus(verb string) {
-	out, err := serviceCommandRun("systemctl", "--user", verb, "localtrees")
+	ctx, cancel := context.WithTimeout(context.Background(), serviceProbeTimeout)
+	defer cancel()
+	out, err := serviceCommandRun(ctx, "systemctl", "--user", verb, "localtrees")
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		fmt.Printf("  systemctl --user %s localtrees: systemctl no respondió\n", verb)
+		return
+	}
 	text := strings.TrimSpace(out)
 	if text == "" && err != nil {
 		text = err.Error()

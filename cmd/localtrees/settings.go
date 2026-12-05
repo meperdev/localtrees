@@ -118,30 +118,31 @@ func writeSettingsPort(port int) error {
 //
 //	--port (when explicitly set) > LOCALTREES_PORT > settings file > default
 //
-// Only the default is non-explicit. A client that asked for nothing is
-// allowed to adopt the port a running daemon already owns; an explicit request
-// (flag, env or saved setting) is not overridden. An explicit --port outside
-// 1..65535 is an error instead of a silent fallback; an invalid
-// LOCALTREES_PORT is ignored with a warning.
-func resolvePort(flagSet bool, flagPort int, env string, stored func() (int, bool)) (port int, explicit bool, err error) {
+// It also returns the winning source (flag|env|settings|default) so doctor can
+// display it without re-deriving the precedence. Only the default is
+// non-explicit. A client that asked for nothing is allowed to adopt the port a
+// running daemon already owns; an explicit request (flag, env or saved setting)
+// is not overridden. An explicit --port outside 1..65535 is an error instead of
+// a silent fallback; an invalid LOCALTREES_PORT is ignored with a warning.
+func resolvePort(flagSet bool, flagPort int, env string, stored func() (int, bool)) (port int, explicit bool, source string, err error) {
 	if flagSet {
 		if !validPort(flagPort) {
-			return 0, false, fmt.Errorf("--port %d fuera de rango (1-65535)", flagPort)
+			return 0, false, "", fmt.Errorf("--port %d fuera de rango (1-65535)", flagPort)
 		}
-		return flagPort, true, nil
+		return flagPort, true, "flag", nil
 	}
 	if env != "" {
 		if n, parseErr := strconv.Atoi(strings.TrimSpace(env)); parseErr == nil && validPort(n) {
-			return n, true, nil
+			return n, true, "env", nil
 		}
 		fmt.Fprintf(os.Stderr, "localtrees: ignoro LOCALTREES_PORT=%q (fuera de rango 1-65535)\n", env)
 	}
 	if stored != nil {
 		if n, ok := stored(); ok && validPort(n) {
-			return n, true, nil
+			return n, true, "settings", nil
 		}
 	}
-	return defaultPort, false, nil
+	return defaultPort, false, "default", nil
 }
 
 func validPort(port int) bool { return port >= minPort && port <= maxPort }
@@ -162,11 +163,11 @@ func (c *common) resolveProxyPort() (int, bool, error) {
 			}
 		})
 	}
-	port, explicit, err := resolvePort(flagSet, c.port, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
+	port, explicit, source, err := resolvePort(flagSet, c.port, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
 	if err != nil {
 		return 0, false, err
 	}
-	c.port, c.portExplicit = port, explicit
+	c.port, c.portExplicit, c.portSource = port, explicit, source
 	c.portResolved = true
 	return c.port, c.portExplicit, nil
 }
@@ -181,6 +182,7 @@ Para que sobreviva al reboot, agregá esa línea en un archivo de /etc/sysctl.d/
 // command: LocalTrees never runs sudo and never touches /etc.
 func cmdConfig(args []string) error {
 	fs := flag.NewFlagSet("config", flag.ExitOnError)
+	portFlag := fs.Int("port", 0, "puerto para mostrar el efectivo en `config get port`")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -193,11 +195,24 @@ func cmdConfig(args []string) error {
 		if len(rest) != 2 || rest[1] != "port" {
 			return errors.New("uso: localtrees config get port")
 		}
-		port, _, err := resolvePort(false, 0, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
+		if saved, ok := readSettingsPort(); ok {
+			fmt.Println(saved)
+		} else {
+			fmt.Printf("sin configurar (default %d)\n", defaultPort)
+		}
+		flagSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "port" {
+				flagSet = true
+			}
+		})
+		port, _, source, err := resolvePort(flagSet, *portFlag, os.Getenv("LOCALTREES_PORT"), readSettingsPort)
 		if err != nil {
 			return err
 		}
-		fmt.Println(port)
+		if source == "env" || source == "flag" {
+			fmt.Printf("efectivo %d (fuente: %s)\n", port, source)
+		}
 		return nil
 	case "set":
 		if len(rest) != 3 || rest[1] != "port" {
