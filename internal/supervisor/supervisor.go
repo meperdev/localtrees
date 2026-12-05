@@ -62,6 +62,7 @@ type Manager struct {
 	keyMu     map[string]*sync.Mutex // one mutex per key, guarded by mu
 	persistMu sync.Mutex             // serializes procs.json writes
 	bg        sync.WaitGroup         // Wait and adopted-watcher goroutines
+	stateErr  error                  // last persist failure, guarded by persistMu
 	alloc     *ports.Allocator
 	logDir    string
 	statePath string

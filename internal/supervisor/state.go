@@ -2,9 +2,11 @@ package supervisor
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 )
 
@@ -76,14 +78,31 @@ func writeState(path string, recs map[string]record) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	// Make the rename durable too. Directory fsync is unsupported on some
+	// platforms (EINVAL); that is not a write failure.
+	if fd, err := os.Open(dir); err == nil {
+		if err := fd.Sync(); err != nil && !errors.Is(err, syscall.EINVAL) {
+			fd.Close()
+			return err
+		}
+		_ = fd.Close()
+	}
+	return nil
 }
 
 // adopt loads procs.json and adopts every record whose process group is still
 // alive and whose start-time token still matches. Everything else is dropped
 // without signalling it: a recycled pid must never be mistaken for our child.
 func (m *Manager) adopt() {
+	type adoption struct {
+		key string
+		p   *proc
+	}
 	recs := readState(m.statePath)
+	var adopted []adoption
 	for key, r := range recs {
 		if r.PID <= 0 || !groupAlive(r.PID) {
 			continue
@@ -92,7 +111,7 @@ func (m *Manager) adopt() {
 		if !ok || token != r.Start {
 			continue
 		}
-		p := &proc{
+		adopted = append(adopted, adoption{key: key, p: &proc{
 			spec: Spec{
 				Key:       key,
 				Project:   r.Project,
@@ -105,15 +124,30 @@ func (m *Manager) adopt() {
 			log:   r.Log,
 			start: time.Now(),
 			token: r.Start,
-		}
-		m.procs[key] = p
-		m.alloc.Adopt(key, r.Port)
+		}})
+	}
+
+	// Insert every adopted proc under one lock, then start the watchers only
+	// after the map is complete, so a watcher never observes a partial map.
+	m.mu.Lock()
+	for _, a := range adopted {
+		m.procs[a.key] = a.p
+	}
+	m.mu.Unlock()
+
+	// alloc.Adopt stays outside m.mu: the lock order is m.mu, then alloc.mu.
+	for _, a := range adopted {
+		m.alloc.Adopt(a.key, a.p.port)
+	}
+	for _, a := range adopted {
+		key, p := a.key, a.p
 		m.bg.Add(1)
 		go func() {
 			defer m.bg.Done()
 			m.watchAdopted(key, p)
 		}()
 	}
+
 	// Drop the records that were not adopted so the next start starts clean.
 	m.persist()
 }
@@ -163,7 +197,19 @@ func (m *Manager) persist() {
 
 	if err := writeState(m.statePath, recs); err != nil {
 		fmt.Fprintf(os.Stderr, "localtrees: state %s: %v\n", m.statePath, err)
+		m.stateErr = err
+		return
 	}
+	m.stateErr = nil
+}
+
+// StateError reports the last procs.json write failure, or nil when the last
+// write succeeded. Persist errors never abort a command; this lets a later unit
+// surface them without parsing stderr.
+func (m *Manager) StateError() error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+	return m.stateErr
 }
 
 func (p *proc) record() record {

@@ -26,6 +26,15 @@ func seedState(t *testing.T, path string, recs map[string]record) {
 	}
 }
 
+// requireStartToken skips on platforms without a usable process start-time
+// token (adoption is Linux-only by design).
+func requireStartToken(t *testing.T) {
+	t.Helper()
+	if _, ok := procStartTime(os.Getpid()); !ok {
+		t.Skip("no process start-time token on this platform")
+	}
+}
+
 func TestStateFileRecordsLiveProcs(t *testing.T) {
 	m, _, dir := newManager(t)
 	work := t.TempDir()
@@ -67,6 +76,7 @@ func TestStateFileRecordsLiveProcs(t *testing.T) {
 }
 
 func TestNewAdoptsALiveProcess(t *testing.T) {
+	requireStartToken(t)
 	m1, _, dir := newManager(t)
 	work := t.TempDir()
 	spec := Spec{Key: "p//web", Project: "p", Service: "web", Cmd: "sleep 30", Dir: work}
@@ -166,6 +176,7 @@ func TestNewDropsStartTimeMismatch(t *testing.T) {
 }
 
 func TestAdoptedExitIsDetected(t *testing.T) {
+	requireStartToken(t)
 	m1, _, dir := newManager(t)
 	work := t.TempDir()
 	spec := Spec{Key: "p//web", Project: "p", Service: "web", Cmd: "sleep 30", Dir: work}
@@ -207,6 +218,7 @@ func TestAdoptedExitIsDetected(t *testing.T) {
 }
 
 func TestAdoptedPortStaysLeased(t *testing.T) {
+	requireStartToken(t)
 	m1, _, dir := newManager(t)
 	work := t.TempDir()
 	spec := Spec{Key: "p//web", Project: "p", Service: "web", Cmd: "sleep 30", Dir: work}
@@ -229,6 +241,125 @@ func TestAdoptedPortStaysLeased(t *testing.T) {
 	t.Cleanup(func() { alloc2.Release("other") })
 	if other == st.Port {
 		t.Fatalf("adopted port %d was handed to another key", st.Port)
+	}
+}
+
+func TestNewAdoptsSeveralRecords(t *testing.T) {
+	requireStartToken(t)
+	m1, _, dir := newManager(t)
+	work := t.TempDir()
+	keys := []string{"p//a", "p//b", "p//c"}
+	pids := map[string]int{}
+	for _, k := range keys {
+		st, err := m1.Up(Spec{Key: k, Project: "p", Service: k, Cmd: "sleep 30", Dir: work})
+		if err != nil {
+			t.Fatalf("Up %s: %v", k, err)
+		}
+		pids[k] = st.PID
+	}
+
+	m2 := New(ports.New(dir), filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
+	t.Cleanup(m2.waitBackground)
+	t.Cleanup(func() {
+		for _, pid := range pids {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	})
+
+	got := map[string]int{}
+	for _, st := range m2.List() {
+		got[st.Key] = st.PID
+	}
+	for _, k := range keys {
+		if got[k] != pids[k] {
+			t.Fatalf("adopted %s pid = %d, want %d", k, got[k], pids[k])
+		}
+	}
+	if err := m2.DownEverything(); err != nil {
+		t.Fatalf("DownEverything: %v", err)
+	}
+}
+
+func TestStateErrorTracksPersistFailure(t *testing.T) {
+	ok, _, _ := newManager(t)
+	if err := ok.StateError(); err != nil {
+		t.Fatalf("StateError on a writable state path = %v, want nil", err)
+	}
+
+	dir := t.TempDir()
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatalf("seed blocker: %v", err)
+	}
+	work := t.TempDir()
+	m := New(ports.New(dir), filepath.Join(dir, "logs"), filepath.Join(blocked, "procs.json"))
+	t.Cleanup(m.waitBackground)
+
+	st, err := m.Up(Spec{Key: "p//web", Project: "p", Service: "web", Cmd: "sleep 30", Dir: work})
+	if err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Down("p//web") })
+	if st.PID == 0 {
+		t.Fatal("no PID")
+	}
+	if err := m.StateError(); err == nil {
+		t.Fatal("StateError = nil, want the persist failure")
+	}
+}
+
+func TestDownRefusesRecycledPid(t *testing.T) {
+	requireStartToken(t)
+	m, alloc, _ := newManager(t)
+
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+
+	const key = "p//web"
+	const port = 23456
+	alloc.Adopt(key, port)
+	m.mu.Lock()
+	m.procs[key] = &proc{
+		spec:  Spec{Key: key, Project: "p", Service: "web"},
+		pid:   pid,
+		port:  port,
+		token: "wrong-token",
+		start: time.Now(),
+	}
+	m.mu.Unlock()
+
+	if err := m.Down(key); err != nil {
+		t.Fatalf("Down: %v", err)
+	}
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("recycled-pid guard signalled process %d: %v", pid, err)
+	}
+
+	exited := false
+	for _, st := range m.List() {
+		if st.Key == key && st.State == "exited" {
+			exited = true
+		}
+	}
+	if !exited {
+		t.Fatal("proc was not marked exited")
+	}
+
+	got, err := alloc.Acquire("other", port)
+	if err != nil {
+		t.Fatalf("Acquire other: %v", err)
+	}
+	t.Cleanup(func() { alloc.Release("other") })
+	if got != port {
+		t.Fatalf("lease was not released: Acquire = %d, want %d", got, port)
 	}
 }
 
