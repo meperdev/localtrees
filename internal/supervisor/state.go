@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	procgroup "localtrees/internal/proc"
 )
 
 // record is one live process as persisted in procs.json. PID is also the
@@ -104,7 +106,7 @@ func (m *Manager) adopt() {
 	recs := readState(m.statePath)
 	var adopted []adoption
 	for key, r := range recs {
-		if r.PID <= 0 || !groupAlive(r.PID) {
+		if r.PID <= 0 || !procgroup.GroupAlive(r.PID) {
 			continue
 		}
 		token, ok := procStartTime(r.PID)
@@ -158,7 +160,7 @@ func (m *Manager) adopt() {
 func (m *Manager) watchAdopted(key string, p *proc) {
 	for {
 		time.Sleep(500 * time.Millisecond)
-		dead := !groupAlive(p.pid)
+		dead := !procgroup.GroupAlive(p.pid)
 		// A readable token that no longer matches means the pid was recycled
 		// into another process group; the group we adopted is gone.
 		if !dead && p.token != "" {

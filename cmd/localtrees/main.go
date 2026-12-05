@@ -23,6 +23,7 @@ import (
 
 	"localtrees/internal/client"
 	"localtrees/internal/daemon"
+	"localtrees/internal/proc"
 )
 
 const version = "0.2.0-dev"
@@ -72,6 +73,8 @@ func run(args []string) error {
 		return cmdMCPConfig()
 	case "config":
 		return cmdConfig(args[1:])
+	case "service":
+		return cmdService(args[1:])
 	case "ui":
 		return cmdUI(args[1:])
 	case "switch", "sw":
@@ -110,6 +113,7 @@ func usage() {
   localtrees mcp                                       servidor MCP por stdio
   localtrees mcp-config                                snippets para registrar el MCP
   localtrees config   get port | set port N            puerto del proxy guardado
+  localtrees service  install|uninstall|status         autoarranque de usuario (Linux/macOS)
   localtrees serve    [--port N] [--bind 127.0.0.1]    el daemon
   localtrees version
 
@@ -194,7 +198,7 @@ func runtimeDir() string {
 	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
 		return filepath.Join(base, "localtrees")
 	}
-	return filepath.Join(os.TempDir(), "localtrees-"+strconv.Itoa(os.Getuid()))
+	return filepath.Join(os.TempDir(), "localtrees-"+strconv.Itoa(userID()))
 }
 
 func socketPath() string { return filepath.Join(runtimeDir(), "localtreesd.sock") }
@@ -237,7 +241,7 @@ func ensureDaemon(c *common) (*client.Client, error) {
 			fmt.Fprintf(os.Stderr, "localtrees: reinicio el daemon (config %s, :%d -> config %s, :%d)\n",
 				info.Config, info.Port, c.configDir(), c.port)
 			if info.PID > 0 {
-				_ = syscall.Kill(info.PID, syscall.SIGTERM)
+				_ = proc.SignalProcess(info.PID, proc.Term)
 			}
 			deadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(deadline) {
@@ -268,7 +272,7 @@ func ensureDaemon(c *common) (*client.Client, error) {
 	}
 
 	cmd := exec.Command(exe, serveArgs(c.configDir(), c.port, bind)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = proc.DetachedAttr()
 	cmd.Stdin = nil
 	cmd.Stdout = f
 	cmd.Stderr = f
@@ -292,6 +296,10 @@ func ensureDaemon(c *common) (*client.Client, error) {
 // --- commands -------------------------------------------------------------
 
 func cmdServe(args []string) error {
+	if err := checkPlatform(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitCode(1)
+	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var c common
 	addCommon(fs, &c)
@@ -311,6 +319,9 @@ func cmdServe(args []string) error {
 		return err
 	}
 	sock := socketPath()
+	if err := checkSocketPath(sock); err != nil {
+		return err
+	}
 	_ = os.Remove(sock)
 
 	d := daemon.New(c.configDir(), c.port, runtimeDir())

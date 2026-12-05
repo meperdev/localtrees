@@ -5,7 +5,6 @@ import (
 	"net"
 	"os"
 	"strconv"
-	"syscall"
 
 	"localtrees/internal/client"
 )
@@ -131,52 +130,29 @@ func closeListeners(lns []net.Listener) {
 	}
 }
 
-// secureDir creates the runtime directory with mode 0700, or validates an
-// existing one: it must be a directory owned by this uid, not a symlink, and
-// world-accessible bits are removed.
-func secureDir(path string) error {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return err
-		}
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			return err
-		}
-		// MkdirAll honours the umask; force the mode the caller asked for.
-		return os.Chmod(path, 0o700)
+// socketPathLimit is the shortest sun_path limit across the supported unixes:
+// macOS allows 104 bytes including the terminating NUL, so 103 usable bytes.
+// Linux allows 108; validating against the tightest one keeps a macOS-only
+// failure from reaching users as an opaque listen error.
+const socketPathLimit = 103
+
+// checkSocketPath rejects a socket path that cannot fit in sun_path before
+// Listen is called. The user can usually fix it by pointing TMPDIR or
+// XDG_RUNTIME_DIR at a shorter directory.
+func checkSocketPath(path string) error {
+	if len(path) <= socketPathLimit {
+		return nil
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("runtime dir %s is a symlink; refusing to use it", path)
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("runtime dir %s is not a directory", path)
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Getuid() {
-		return fmt.Errorf("runtime dir %s is owned by uid %d, not %d", path, st.Uid, os.Getuid())
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(path, 0o700); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fmt.Errorf(
+		"la ruta del socket %s mide %d bytes y el límite es %d; usá un TMPDIR o XDG_RUNTIME_DIR más corto (por ejemplo /tmp/lt)",
+		path, len(path), socketPathLimit)
 }
 
-// listenUnix creates the unix socket with a restrictive umask, so the file is
-// never observable with a permissive mode between listen and chmod. The
-// explicit chmod is a second guard for platforms where umask does not apply.
-func listenUnix(path string) (net.Listener, error) {
-	old := syscall.Umask(0o177)
-	defer syscall.Umask(old)
-
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return nil, err
+// checkPlatform refuses to run serve natively where localtrees has no process
+// groups or unix sockets.
+func checkPlatform() error {
+	if platformSupported() {
+		return nil
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		ln.Close()
-		return nil, err
-	}
-	return ln, nil
+	return fmt.Errorf("localtrees no corre nativo en este sistema; usalo dentro de WSL2 (ver README)")
 }

@@ -11,11 +11,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// goos is a seam for tests; production reads runtime.GOOS once.
+var goos = runtime.GOOS
 
 // Every docker invocation is bounded. Probes are read-only and must answer
 // fast; compose up can build images and boot a database, and down may need to
@@ -91,10 +95,14 @@ func (c *Client) resolve() {
 	switch {
 	case c.probe("docker", "info"):
 		c.prefix = []string{"docker"}
-	case c.probe("sudo", "-n", "docker", "info"):
+	case goos == "linux" && c.probe("sudo", "-n", "docker", "info"):
 		c.prefix = []string{"sudo", "-n", "docker"}
 	default:
-		c.err = errors.New("docker is not responding and `sudo -n docker` is not either: add your user to the docker group")
+		if goos == "linux" {
+			c.err = errors.New("docker is not responding and `sudo -n docker` is not either: add your user to the docker group")
+		} else {
+			c.err = errors.New("docker is not responding: is Docker Desktop running?")
+		}
 	}
 	c.resolved = true
 	c.at = time.Now()
@@ -231,6 +239,13 @@ func Isolate(raw map[string]any, projectName, containerName string, port int) (m
 			if ports, ok := svc["ports"].([]any); ok && len(ports) > 0 {
 				if first, ok := ports[0].(map[string]any); ok {
 					first["published"] = strconv.Itoa(port)
+					// Docker Desktop on macOS publishes on 0.0.0.0 by default,
+					// which would expose the database to the LAN. Pin the port
+					// we rewrite to loopback unless the compose file already
+					// chose a host IP.
+					if ip, _ := first["host_ip"].(string); ip == "" {
+						first["host_ip"] = "127.0.0.1"
+					}
 				}
 			}
 		}

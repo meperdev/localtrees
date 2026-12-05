@@ -14,10 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"localtrees/internal/ports"
+	procgroup "localtrees/internal/proc"
 )
 
 // Spec is one process to run.
@@ -140,7 +140,7 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	c.Stdout = f
 	c.Stderr = f
 	c.Stdin = nil
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	c.SysProcAttr = procgroup.NewGroupAttr()
 
 	fmt.Fprintf(f, "\n=== localtrees %s %s (port %d) ===\n", time.Now().Format(time.RFC3339), s.Key, port)
 
@@ -209,17 +209,17 @@ func (m *Manager) Down(key string) error {
 	}
 
 	pgid := pid // Setpgid makes the leader the group leader: pid == pgid.
-	if !groupAlive(pgid) {
+	if !procgroup.GroupAlive(pgid) {
 		// Nothing to signal. This also covers an already-exited process
 		// whose pid may have been recycled into an unrelated group.
 		m.markExitedLocked(p, key)
 		return nil
 	}
 
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	_ = procgroup.SignalGroup(pgid, procgroup.Term)
 	waitGroupDead(pgid, 5*time.Second)
-	if groupAlive(pgid) {
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	if procgroup.GroupAlive(pgid) {
+		_ = procgroup.SignalGroup(pgid, procgroup.Kill)
 		waitGroupDead(pgid, time.Second)
 	}
 	m.markExitedLocked(p, key)
@@ -256,19 +256,11 @@ func (m *Manager) markExited(p *proc, key string) {
 func waitGroupDead(pgid int, d time.Duration) {
 	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
-		if !groupAlive(pgid) {
+		if !procgroup.GroupAlive(pgid) {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-}
-
-// groupAlive reports whether any process in the group still exists. EPERM
-// means the group exists but belongs to another user, which still counts as
-// alive: we must not assume it is gone.
-func groupAlive(pgid int) bool {
-	err := syscall.Kill(-pgid, 0)
-	return err == nil || err == syscall.EPERM
 }
 
 // DownAll stops every process of a project/worktree pair. Keys are stopped in

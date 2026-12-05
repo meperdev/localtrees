@@ -99,6 +99,28 @@ func TestListenUnixSocketIs0600(t *testing.T) {
 	}
 }
 
+// The unix socket path must fit in sun_path before Listen is called. macOS
+// allows 104 bytes including the trailing NUL, the tightest of the supported
+// systems, so 103 usable bytes is the limit. A too-long path is a named error
+// with a fix, not an opaque listen failure.
+func TestCheckSocketPath(t *testing.T) {
+	limit := strings.Repeat("a", socketPathLimit)
+	if err := checkSocketPath(limit); err != nil {
+		t.Fatalf("checkSocketPath(%d bytes) = %v, want nil", len(limit), err)
+	}
+
+	tooLong := strings.Repeat("a", socketPathLimit+1)
+	err := checkSocketPath(tooLong)
+	if err == nil {
+		t.Fatalf("checkSocketPath(%d bytes) = nil, want an error", len(tooLong))
+	}
+	for _, want := range []string{tooLong, "TMPDIR", "XDG_RUNTIME_DIR"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %q, missing %q", err, want)
+		}
+	}
+}
+
 // serveArgs is the pure argv builder for a detached daemon. It carries the
 // bind it is given and never re-adds --unsafe-bind behind the user's back: a
 // restart that inherits a non-loopback bind would silently re-expose the

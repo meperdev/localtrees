@@ -9,10 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"localtrees/internal/config"
+	"localtrees/internal/proc"
 	"localtrees/internal/worktree"
 )
 
@@ -195,10 +195,10 @@ func (d *Daemon) StartTask(path, id string, limit time.Duration) (string, error)
 
 	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = proc.NewGroupAttr()
 	// Kill the whole process group, not just the shell: a task can leave
 	// children behind and they must not outlive cancellation.
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Cancel = func() error { return proc.SignalGroup(cmd.Process.Pid, proc.Kill) }
 	// A background child that inherits stdout must not hang Wait forever.
 	cmd.WaitDelay = 2 * time.Second
 

@@ -1,3 +1,5 @@
+//go:build unix
+
 package docker
 
 import (
@@ -107,6 +109,49 @@ func TestIsolateRewritesIdentityAndPort(t *testing.T) {
 	net := got["networks"].(map[string]any)["default"].(map[string]any)
 	if net["name"] != "localtrees-meperpos_default" {
 		t.Errorf("network name = %v, want it namespaced", net["name"])
+	}
+}
+
+// Docker Desktop on macOS publishes every port on 0.0.0.0 unless the compose
+// file pins a host IP. The port Isolate rewrites must land on loopback so
+// localtrees never exposes a database to the LAN by accident.
+func TestIsolatePinsLoopbackOnRewrittenPort(t *testing.T) {
+	raw, err := decodeJSON(`{
+	  "services": {"db": {"image": "postgres", "ports": [{"target": 5432, "published": "5432"}]}}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := Isolate(raw, "localtrees-p", "", 5434)
+	if err != nil {
+		t.Fatalf("Isolate: %v", err)
+	}
+	port := got["services"].(map[string]any)["db"].(map[string]any)["ports"].([]any)[0].(map[string]any)
+	if port["published"] != "5434" {
+		t.Fatalf("published = %v, want 5434", port["published"])
+	}
+	if port["host_ip"] != "127.0.0.1" {
+		t.Errorf("host_ip = %v, want 127.0.0.1 on a rewritten port", port["host_ip"])
+	}
+}
+
+// An explicit host IP is the author's choice and must survive Isolate.
+func TestIsolateKeepsExplicitHostIP(t *testing.T) {
+	raw, err := decodeJSON(`{
+	  "services": {"db": {"image": "postgres", "ports": [{"target": 5432, "published": "5432", "host_ip": "0.0.0.0"}]}}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := Isolate(raw, "localtrees-p", "", 5434)
+	if err != nil {
+		t.Fatalf("Isolate: %v", err)
+	}
+	port := got["services"].(map[string]any)["db"].(map[string]any)["ports"].([]any)[0].(map[string]any)
+	if port["host_ip"] != "0.0.0.0" {
+		t.Errorf("host_ip = %v, want the explicit 0.0.0.0 preserved", port["host_ip"])
 	}
 }
 
@@ -340,6 +385,43 @@ exit 0
 	}
 	if got := countContaining(t, logPath, "info"); got != 1 {
 		t.Fatalf("detection calls = %d, want 1 inside the retry window", got)
+	}
+}
+
+// The `sudo -n docker` fallback exists for a Linux docker socket that denies
+// the user. On macOS Docker Desktop there is no sudo path: probing it would
+// only add a failure and a misleading hint.
+func TestSudoFallbackOnlyRunsOnLinux(t *testing.T) {
+	logPath := fakeDocker(t, `case "$*" in
+  info) exit 1 ;;
+esac
+exit 0
+`)
+	dir := filepath.Dir(logPath)
+	sudoLog := filepath.Join(dir, "sudo.log")
+	sudo := "#!/bin/sh\necho \"$@\" >> \"$SUDO_LOG\"\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte(sudo), 0o755); err != nil {
+		t.Fatalf("write fake sudo: %v", err)
+	}
+	t.Setenv("SUDO_LOG", sudoLog)
+
+	old := goos
+	t.Cleanup(func() { goos = old })
+
+	goos = "linux"
+	if err := Detect().Available(); err != nil {
+		t.Fatalf("Available on linux = %v, want the sudo fallback to work", err)
+	}
+	if got := countContaining(t, sudoLog, "info"); got != 1 {
+		t.Fatalf("sudo probe calls on linux = %d, want 1", got)
+	}
+
+	goos = "darwin"
+	if err := Detect().Available(); err == nil {
+		t.Fatal("Available on darwin = nil, want no sudo fallback")
+	}
+	if got := countContaining(t, sudoLog, "info"); got != 1 {
+		t.Fatalf("sudo probe calls after darwin = %d, want still 1", got)
 	}
 }
 
