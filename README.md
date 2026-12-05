@@ -268,8 +268,11 @@ localtrees migrate-volumes --from devstack --apply    # copia
 La simulación lista cada volumen legado, su nombre nuevo y los comandos exactos
 que correría `--apply`. La copia crea el volumen destino y lo llena con
 `cp -a`, montando el origen como `:ro`: **el origen nunca se borra ni se
-modifica**, y un destino que ya existe se omite. `--apply` se niega a empezar si
-algún contenedor usa el origen o el destino, así que bajá antes los stacks
+modifica**, y un destino que ya existe se omite. Si una copia falla, se borra el
+destino que esa corrida acababa de crear (nunca uno previo): reintentar vuelve a
+planear el par. Si ese borrado también falla, el error dice el `docker volume rm`
+exacto para limpiarlo. `--apply` se niega a empezar si algún contenedor usa el
+origen o el destino, **aunque esté detenido**, así que bajá antes los stacks
 (`localtrees down --all` y el `docker compose down` del proyecto viejo).
 `--project ID` limita la migración a un proyecto y `--image` elige la imagen
 efímera (default `alpine:3`). Es solo CLI, nunca se expone por MCP.

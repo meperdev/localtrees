@@ -28,7 +28,7 @@ func secureDir(path string) error {
 		}
 		return os.Chmod(path, 0o700)
 	}
-	problem, fixable := runtimeDirProblem(path)
+	problem, fixable := runtimeDirProblem(path, os.Lstat)
 	if problem == "" {
 		return nil
 	}

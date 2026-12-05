@@ -647,17 +647,12 @@ func cmdRoutes(args []string) error {
 	if err != nil {
 		return err
 	}
+	if c.json {
+		return printRoutesJSON(cl)
+	}
 	routes, err := cl.Routes()
 	if err != nil {
 		return err
-	}
-	if c.json {
-		problems, err := cl.Problems()
-		if err != nil {
-			return err
-		}
-		info, _ := cl.Info()
-		return printCompact(routesEnvelope(routes, problems, info))
 	}
 	if len(routes) == 0 {
 		fmt.Println("sin rutas vivas: corré `localtrees up` en algún worktree")
@@ -667,6 +662,23 @@ func cmdRoutes(args []string) error {
 		fmt.Println(routeLine(r, c.port))
 	}
 	return nil
+}
+
+// printRoutesJSON is `routes --json`. It degrades like the MCP: a failing
+// problems call keeps the route table, emits an empty problems array and warns
+// on stderr instead of failing the whole view.
+func printRoutesJSON(cl *client.Client) error {
+	routes, err := cl.Routes()
+	if err != nil {
+		return err
+	}
+	problems, err := cl.Problems()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "localtrees: no pude leer los problemas del daemon (%v); sigo con la tabla de rutas\n", err)
+		problems = []string{}
+	}
+	info, _ := cl.Info()
+	return printCompact(routesEnvelope(routes, problems, info))
 }
 
 // routeLine formats one line of `localtrees routes`. The port belongs to the

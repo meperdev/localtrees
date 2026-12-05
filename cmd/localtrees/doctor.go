@@ -238,7 +238,7 @@ func checkRuntime(env doctorEnv) doctorCheck {
 	case err != nil:
 		issues = append(issues, fmt.Sprintf("no pude leer %s: %v", env.runtimeDir, err))
 	default:
-		if problem, _ := runtimeDirProblem(env.runtimeDir); problem != "" {
+		if problem, _ := runtimeDirProblem(env.runtimeDir, env.lstat); problem != "" {
 			issues = append(issues, problem)
 		}
 	}

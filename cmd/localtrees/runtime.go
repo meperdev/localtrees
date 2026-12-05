@@ -83,11 +83,13 @@ func adoptRunningPort(info client.Info, c *common, read func() (int, bool), writ
 }
 
 // runtimeDirProblem is the one read-only ownership and permission policy shared
-// by secureDir and doctor. It returns "" when the path is missing or acceptable,
-// and fixable is true only for a directory whose mode secureDir may repair: a
-// symlink, a non-directory or a foreign owner must be fixed by the user.
-func runtimeDirProblem(path string) (problem string, fixable bool) {
-	fi, err := os.Lstat(path)
+// by secureDir and doctor. lstat is injected so doctor's seam controls the
+// verdict instead of the real filesystem. It returns "" when the path is missing
+// or acceptable, and fixable is true only for a directory whose mode secureDir
+// may repair: a symlink, a non-directory or a foreign owner must be fixed by the
+// user.
+func runtimeDirProblem(path string, lstat func(string) (os.FileInfo, error)) (problem string, fixable bool) {
+	fi, err := lstat(path)
 	if err != nil {
 		return "", false
 	}

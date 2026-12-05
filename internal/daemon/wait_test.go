@@ -83,8 +83,11 @@ func TestUpReturnsStartingWithRetryAfter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpWait: %v", err)
 	}
-	if elapsed >= 2*time.Second {
-		t.Fatalf("UpWait blocked %s, want <= 2s", elapsed)
+	// The budget is the wait plus the final status probe (one 700ms health
+	// timeout) and a poll tick; 2s of slack keeps -race runs under load green
+	// while still catching a wait that ignores its budget (sleep 30).
+	if elapsed >= 3*time.Second {
+		t.Fatalf("UpWait blocked %s, want < 3s for a 1s wait", elapsed)
 	}
 	if got := stateOf(inst, "web"); got != "starting" {
 		t.Fatalf("web state = %q, want starting", got)

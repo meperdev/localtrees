@@ -247,6 +247,31 @@ func TestVolumeNameMatchesIsolate(t *testing.T) {
 	}
 }
 
+// VolumeInUse must count stopped containers too: a stopped stack still holds
+// the volume and the migration must refuse to copy into it.
+func TestVolumeInUseCountsStopped(t *testing.T) {
+	logPath := fakeDocker(t, `case "$1" in
+  info) exit 0 ;;
+  ps) echo "abc123" ;;
+esac
+exit 0
+`)
+	inUse, err := Detect().VolumeInUse("postgres_data")
+	if err != nil {
+		t.Fatalf("VolumeInUse: %v", err)
+	}
+	if !inUse {
+		t.Fatal("VolumeInUse = false, want true for a mounted volume")
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read calls log: %v", err)
+	}
+	if !strings.Contains(string(raw), "ps -a -q --filter volume=postgres_data") {
+		t.Fatalf("VolumeInUse did not ask for stopped containers:\n%s", raw)
+	}
+}
+
 // A hung `docker compose ps` must not block the caller forever: the probe
 // timeout cancels the child and returns an English error naming the duration.
 func TestProbeTimesOut(t *testing.T) {

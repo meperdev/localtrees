@@ -30,7 +30,7 @@ func secureDir(path string) error {
 		// MkdirAll honours the umask; force the mode the caller asked for.
 		return os.Chmod(path, 0o700)
 	}
-	problem, fixable := runtimeDirProblem(path)
+	problem, fixable := runtimeDirProblem(path, os.Lstat)
 	if problem == "" {
 		return nil
 	}

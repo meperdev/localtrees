@@ -445,7 +445,7 @@ func TestRuntimeDirProblem(t *testing.T) {
 		if err := os.Chmod(dir, 0o755); err != nil {
 			t.Fatalf("chmod: %v", err)
 		}
-		problem, fixable := runtimeDirProblem(dir)
+		problem, fixable := runtimeDirProblem(dir, os.Lstat)
 		if problem == "" || !fixable {
 			t.Fatalf("runtimeDirProblem = (%q, %v), want a fixable problem", problem, fixable)
 		}
@@ -466,14 +466,14 @@ func TestRuntimeDirProblem(t *testing.T) {
 		if err := os.Symlink(t.TempDir(), link); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
-		problem, fixable := runtimeDirProblem(link)
+		problem, fixable := runtimeDirProblem(link, os.Lstat)
 		if problem == "" || fixable {
 			t.Fatalf("runtimeDirProblem(symlink) = (%q, %v), want a non-fixable problem", problem, fixable)
 		}
 	})
 
 	t.Run("missing dir is not a problem", func(t *testing.T) {
-		problem, fixable := runtimeDirProblem(filepath.Join(t.TempDir(), "not-yet"))
+		problem, fixable := runtimeDirProblem(filepath.Join(t.TempDir(), "not-yet"), os.Lstat)
 		if problem != "" || fixable {
 			t.Fatalf("runtimeDirProblem(missing) = (%q, %v), want none", problem, fixable)
 		}

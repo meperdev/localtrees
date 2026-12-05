@@ -146,6 +146,31 @@ func TestDoctorRuntimeRejectsPermissiveDir(t *testing.T) {
 	}
 }
 
+// symlinkFileInfo lets a test inject a symlink through doctor's lstat seam.
+type symlinkFileInfo struct{}
+
+func (symlinkFileInfo) Name() string       { return "runtime" }
+func (symlinkFileInfo) Size() int64        { return 0 }
+func (symlinkFileInfo) Mode() os.FileMode  { return os.ModeSymlink | 0o777 }
+func (symlinkFileInfo) ModTime() time.Time { return time.Time{} }
+func (symlinkFileInfo) IsDir() bool        { return false }
+func (symlinkFileInfo) Sys() any           { return nil }
+
+// runtimeDirProblem must read the file through the injected lstat, not the real
+// filesystem: doctor's verdict has to come from its seam.
+func TestDoctorRuntimeUsesInjectedLstat(t *testing.T) {
+	env := healthyDoctorEnv(t)
+	env.lstat = func(string) (os.FileInfo, error) { return symlinkFileInfo{}, nil }
+
+	got := findCheck(t, runDoctor(env), "runtime")
+	if got.Status != doctorFail {
+		t.Fatalf("status = %s, want fail for an injected symlink", got.Status)
+	}
+	if !strings.Contains(got.Detail, "symlink") {
+		t.Errorf("detail does not name the symlink: %s", got.Detail)
+	}
+}
+
 func TestDoctorRuntimeFailsOnLongSocketPath(t *testing.T) {
 	env := healthyDoctorEnv(t)
 	env.socketPath = "/tmp/" + strings.Repeat("x", socketPathLimit) + "/localtreesd.sock"

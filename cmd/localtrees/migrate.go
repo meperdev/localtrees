@@ -124,10 +124,14 @@ func printVolumePlan(pairs []volumePair, image string) {
 }
 
 // applyVolumePlan copies one pair at a time. It refuses before touching
-// anything while a container mounts either side, never overwrites an existing
-// target, and stops at the first failure naming how many pairs were copied.
+// anything while a container mounts either side of a pair it will copy, never
+// overwrites an existing target, cleans up a target it created when the copy
+// fails, and stops at the first failure naming how many pairs were copied.
 func applyVolumePlan(cl *docker.Client, pairs []volumePair, image string) error {
 	for _, p := range pairs {
+		if p.Exists {
+			continue
+		}
 		for _, name := range []string{p.Source, p.Target} {
 			inUse, err := cl.VolumeInUse(name)
 			if err != nil {
@@ -148,7 +152,11 @@ func applyVolumePlan(cl *docker.Client, pairs []volumePair, image string) error 
 			return fmt.Errorf("crear %s: %w (copiados antes: %d)", p.Target, err, done)
 		}
 		if err := cl.VolumeCopy(p.Source, p.Target, image); err != nil {
-			return fmt.Errorf("copiar %s → %s: %w (copiados antes: %d)", p.Source, p.Target, err, done)
+			copyErr := fmt.Errorf("copiar %s → %s: %w (copiados antes: %d)", p.Source, p.Target, err, done)
+			if rmErr := cl.VolumeRemove(p.Target); rmErr != nil {
+				return fmt.Errorf("%w; destino parcial %s: borralo con 'docker volume rm %s' antes de reintentar", copyErr, p.Target, p.Target)
+			}
+			return copyErr
 		}
 		done++
 		fmt.Printf("%s → %s\n", p.Source, p.Target)

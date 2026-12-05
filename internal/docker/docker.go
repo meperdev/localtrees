@@ -360,11 +360,19 @@ func (c *Client) VolumeCreate(name string) error {
 // VolumeInUse reports whether any container, running or stopped, mounts the
 // volume. The migration refuses to copy while a stack holds either side.
 func (c *Client) VolumeInUse(name string) (bool, error) {
-	out, err := c.run(probeTimeout, "", "ps", "-q", "--filter", "volume="+name)
+	out, err := c.run(probeTimeout, "", "ps", "-a", "-q", "--filter", "volume="+name)
 	if err != nil {
 		return false, err
 	}
 	return strings.TrimSpace(out) != "", nil
+}
+
+// VolumeRemove deletes a volume. The migration calls it only to clean up a
+// target it created in this run after a failed copy; never on a source or a
+// pre-existing target.
+func (c *Client) VolumeRemove(name string) error {
+	_, err := c.run(configTimeout, "", "volume", "rm", name)
+	return err
 }
 
 // VolumeCopy copies the contents of src into the already-created dst through a
