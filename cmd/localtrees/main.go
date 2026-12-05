@@ -359,6 +359,15 @@ func cmdDown(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	pathSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "path" {
+			pathSet = true
+		}
+	})
+	if err := downFlagsConflict(*all, pathSet); err != nil {
+		return err
+	}
 	cl, err := ensureDaemon(&c)
 	if err != nil {
 		return err
@@ -383,6 +392,15 @@ func cmdDown(args []string) error {
 		fmt.Fprintln(os.Stderr, "localtrees: "+notice)
 	}
 	fmt.Println("localtrees: bajado")
+	return nil
+}
+
+// downFlagsConflict rejects --all and an explicit --path together: --all means
+// every worktree, so silently ignoring a path would be a lie.
+func downFlagsConflict(all, pathSet bool) error {
+	if all && pathSet {
+		return fmt.Errorf("--all y --path son excluyentes: --all baja todos los worktrees")
+	}
 	return nil
 }
 
