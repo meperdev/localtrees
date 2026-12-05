@@ -222,7 +222,6 @@ exit 0
 // outlive it.
 func TestComposeUpUsesLongTimeout(t *testing.T) {
 	shrink(t, &probeTimeout, 50*time.Millisecond)
-	shrink(t, &upTimeout, 3*time.Second)
 	fakeDocker(t, `case "$*" in
   info) exit 0 ;;
   *" up "*) /bin/sleep 1 ;;
@@ -252,5 +251,42 @@ func TestDetectionRetriesAfterFailure(t *testing.T) {
 
 	if err := c.Available(); err != nil {
 		t.Fatalf("Available after retry = %v, want nil", err)
+	}
+}
+
+// LOCALTREES_COMPOSE_UP_TIMEOUT overrides the compose up deadline. "0" means
+// no deadline; an invalid value falls back to the default.
+func TestComposeUpTimeout(t *testing.T) {
+	cases := map[string]struct {
+		env  string
+		want time.Duration
+	}{
+		"default":  {"", 30 * time.Minute},
+		"explicit": {"45m", 45 * time.Minute},
+		"disabled": {"0", 0},
+		"invalid":  {"bogus", 30 * time.Minute},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := composeUpTimeout(tc.env); got != tc.want {
+				t.Fatalf("composeUpTimeout(%q) = %s, want %s", tc.env, got, tc.want)
+			}
+		})
+	}
+}
+
+// With the override at "0", a slow compose up must outlive the default
+// deadline instead of being killed.
+func TestComposeUpZeroEnvDisablesDeadline(t *testing.T) {
+	shrink(t, &upTimeout, 100*time.Millisecond)
+	t.Setenv("LOCALTREES_COMPOSE_UP_TIMEOUT", "0")
+	fakeDocker(t, `case "$*" in
+  info) exit 0 ;;
+  *" up "*) /bin/sleep 1 ;;
+esac
+exit 0
+`)
+	if err := Detect().Up(t.TempDir(), "gen.json", "localtrees-p"); err != nil {
+		t.Fatalf("Up with the deadline disabled: %v", err)
 	}
 }

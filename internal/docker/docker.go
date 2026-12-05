@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -21,13 +22,43 @@ import (
 // stop the containers first.
 var (
 	probeTimeout = 5 * time.Second
-	upTimeout    = 5 * time.Minute
+	upTimeout    = 30 * time.Minute
 	downTimeout  = 2 * time.Minute
 
 	// detectRetry is how long a failed detection is cached before retrying.
 	// A success is cached for the process lifetime.
 	detectRetry = 30 * time.Second
+
+	composeUpWarn sync.Once
 )
+
+// composeUpTimeoutEnv overrides the compose up deadline. "0" disables it.
+const composeUpTimeoutEnv = "LOCALTREES_COMPOSE_UP_TIMEOUT"
+
+// composeUpTimeout parses the override; "" or an invalid value uses the
+// default, and "0" means no deadline at all.
+func composeUpTimeout(env string) time.Duration {
+	if env == "" {
+		return upTimeout
+	}
+	d, err := time.ParseDuration(env)
+	if err != nil {
+		return upTimeout
+	}
+	return d
+}
+
+// resolveComposeUpTimeout reads the override at call time and warns once when
+// it is invalid.
+func resolveComposeUpTimeout() time.Duration {
+	env := os.Getenv(composeUpTimeoutEnv)
+	if _, err := time.ParseDuration(env); env != "" && err != nil {
+		composeUpWarn.Do(func() {
+			fmt.Fprintf(os.Stderr, "localtrees: ignoring %s=%q (invalid duration)\n", composeUpTimeoutEnv, env)
+		})
+	}
+	return composeUpTimeout(env)
+}
 
 // Client runs docker, escalating through `sudo -n` when the socket denies the
 // current user. It never prompts: a daemon has no terminal, and a dialog
@@ -96,7 +127,11 @@ func (c *Client) run(timeout time.Duration, dir string, args ...string) (string,
 
 	bin := prefix[0]
 	argv := append(append([]string{}, prefix[1:]...), args...)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx := context.Background()
+	cancel := func() {}
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Dir = dir
@@ -243,7 +278,7 @@ func ComposeProjectName(id string) string {
 
 // Up starts the isolated compose project.
 func (c *Client) Up(dir, generated, projectName string) error {
-	_, err := c.run(upTimeout, dir, "compose", "-p", projectName, "-f", generated, "up", "-d")
+	_, err := c.run(resolveComposeUpTimeout(), dir, "compose", "-p", projectName, "-f", generated, "up", "-d")
 	return err
 }
 
