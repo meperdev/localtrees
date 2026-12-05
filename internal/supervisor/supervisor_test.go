@@ -25,7 +25,7 @@ func newManager(t *testing.T) (*Manager, *ports.Allocator, string) {
 	m := New(alloc, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
 	// Registered before each test's own cleanups, so it runs after Down/kill but
 	// before t.TempDir removes the directory.
-	t.Cleanup(m.waitBackground)
+	t.Cleanup(m.Wait)
 	return m, alloc, dir
 }
 
@@ -522,7 +522,7 @@ func TestLogsArePrivate(t *testing.T) {
 	}
 
 	m := New(ports.New(dir), logDir, filepath.Join(dir, "procs.json"))
-	t.Cleanup(m.waitBackground)
+	t.Cleanup(m.Wait)
 	spec := Spec{
 		Key:     key,
 		Project: "p",

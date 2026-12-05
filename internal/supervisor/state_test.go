@@ -88,7 +88,7 @@ func TestNewAdoptsALiveProcess(t *testing.T) {
 
 	// m1 is abandoned without Down; m2 must adopt what it left behind.
 	m2 := New(ports.New(dir), filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
-	t.Cleanup(m2.waitBackground)
+	t.Cleanup(m2.Wait)
 	// Registered after the wait cleanup, so it runs first and the watcher ends.
 	t.Cleanup(func() { _ = syscall.Kill(-st.PID, syscall.SIGKILL) })
 
@@ -189,7 +189,7 @@ func TestAdoptedExitIsDetected(t *testing.T) {
 
 	alloc2 := ports.New(dir)
 	m2 := New(alloc2, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
-	t.Cleanup(m2.waitBackground)
+	t.Cleanup(m2.Wait)
 	t.Cleanup(func() { _ = m2.Down(spec.Key) })
 
 	if err := syscall.Kill(-st.PID, syscall.SIGKILL); err != nil {
@@ -231,7 +231,7 @@ func TestAdoptedPortStaysLeased(t *testing.T) {
 
 	alloc2 := ports.New(dir)
 	m2 := New(alloc2, filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
-	t.Cleanup(m2.waitBackground)
+	t.Cleanup(m2.Wait)
 	t.Cleanup(func() { _ = m2.Down(spec.Key) })
 
 	other, err := alloc2.Acquire("other", st.Port)
@@ -259,7 +259,7 @@ func TestNewAdoptsSeveralRecords(t *testing.T) {
 	}
 
 	m2 := New(ports.New(dir), filepath.Join(dir, "logs"), filepath.Join(dir, "procs.json"))
-	t.Cleanup(m2.waitBackground)
+	t.Cleanup(m2.Wait)
 	t.Cleanup(func() {
 		for _, pid := range pids {
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
@@ -293,7 +293,7 @@ func TestStateErrorTracksPersistFailure(t *testing.T) {
 	}
 	work := t.TempDir()
 	m := New(ports.New(dir), filepath.Join(dir, "logs"), filepath.Join(blocked, "procs.json"))
-	t.Cleanup(m.waitBackground)
+	t.Cleanup(m.Wait)
 
 	st, err := m.Up(Spec{Key: "p//web", Project: "p", Service: "web", Cmd: "sleep 30", Dir: work})
 	if err != nil {

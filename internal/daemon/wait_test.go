@@ -34,6 +34,7 @@ func newWaitDaemon(t *testing.T, services string) (*Daemon, string) {
 		t.Fatalf("write config: %v", err)
 	}
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	t.Cleanup(func() { _ = d.DownAll() })
 	return d, proj
 }

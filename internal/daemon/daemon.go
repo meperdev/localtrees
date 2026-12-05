@@ -103,6 +103,13 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 	return d
 }
 
+// Close waits until every supervisor background goroutine has finished, so no
+// late persist writes into a runtime dir that is about to be removed. It never
+// stops services: daemon shutdown must leave children running for the next
+// daemon to adopt. serve does not call it (it would block until every child
+// exits); it exists for tests and orderly embedding after Down/DownAll.
+func (d *Daemon) Close() { d.mgr.Wait() }
+
 // SetBind records the address the proxy listens on. The serve command calls it
 // once at startup; /api/health reports it so a client can restart the daemon
 // with the same bind.

@@ -78,6 +78,7 @@ func TestProbeCacheAvoidsRepeatedDockerCalls(t *testing.T) {
 	writeComposeProject(t, cfg, proj, "db", "cache")
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	// Start both services first so both generated compose files exist; then
 	// polling Resolve must still probe each service at most once.
 	inst := Instance{Project: "p", Worktree: "", Dir: proj}
@@ -145,6 +146,7 @@ func TestProbeCacheIsPerService(t *testing.T) {
 	}
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	inst := Instance{Project: "p", Worktree: "", Dir: proj}
 	if _, err := d.startInstance(inst, []string{"db", "redis"}); err != nil {
 		t.Fatalf("start: %v", err)
@@ -188,6 +190,7 @@ func TestDownKeepsComposeWhileAnotherInstanceUsesIt(t *testing.T) {
 	writeComposeProject(t, cfg, proj, "db")
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	store, _, err := config.LoadDir(cfg)
 	if err != nil {
 		t.Fatalf("LoadDir: %v", err)
@@ -248,6 +251,7 @@ func TestProbeCacheExpires(t *testing.T) {
 	}
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	inst := Instance{Project: "p", Worktree: "", Dir: proj}
 	if _, err := d.startInstance(inst, []string{"db"}); err != nil {
 		t.Fatalf("start: %v", err)
@@ -282,6 +286,7 @@ func TestDownKeepsDockerUserWhenStopFails(t *testing.T) {
 	writeComposeProject(t, cfg, proj, "db")
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	store, _, err := config.LoadDir(cfg)
 	if err != nil {
 		t.Fatalf("LoadDir: %v", err)

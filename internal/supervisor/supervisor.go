@@ -172,11 +172,12 @@ func (m *Manager) Up(s Spec) (Status, error) {
 	return sn.status(), nil
 }
 
-// waitBackground blocks until every Wait and adopted-watcher goroutine has
-// finished. Tests call it before removing their temp dir so no late persist can
-// write into a directory that is already gone; production never needs it
-// because each goroutine ends with its process.
-func (m *Manager) waitBackground() { m.bg.Wait() }
+// Wait blocks until every Wait and adopted-watcher goroutine has finished.
+// Tests and orderly embeddings call it before removing their runtime dir so no
+// late persist can write into a directory that is already gone. serve never
+// calls it: it would block until every child exits, and shutdown must leave
+// children running for the next daemon to adopt.
+func (m *Manager) Wait() { m.bg.Wait() }
 
 // Down stops the process group of key. It never signals a process it did not
 // start: the group was created by this daemon. It waits for the whole group,

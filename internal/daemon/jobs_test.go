@@ -37,7 +37,9 @@ func newTaskDaemon(t *testing.T, tasks ...taskSpec) (*Daemon, string) {
 	if err := os.WriteFile(filepath.Join(cfg, "p.json"), raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return New(cfg, 80, t.TempDir()), proj
+	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
+	return d, proj
 }
 
 func readPID(t *testing.T, path string) int {

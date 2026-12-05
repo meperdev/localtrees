@@ -26,6 +26,7 @@ func TestHandlerSeesRoutesBuiltAfterConstruction(t *testing.T) {
 	}
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	handler := d.Handler() // obtained before any route existed
 
 	if err := d.Rebuild(); err != nil {
@@ -57,6 +58,7 @@ func TestHandlerSeesRoutesBuiltAfterConstruction(t *testing.T) {
 func TestResolveRejectsUnknownPath(t *testing.T) {
 	cfg := t.TempDir()
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	if _, err := d.Resolve(t.TempDir()); err == nil {
 		t.Fatal("expected an error for a path outside every declared project")
 	}
@@ -82,6 +84,7 @@ func TestRunTaskReturnsOutputAndExitCode(t *testing.T) {
 	}
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 
 	res, err := d.RunTask(proj, "hello", 10*time.Second)
 	if err != nil {
@@ -120,6 +123,7 @@ func newServiceDaemon(t *testing.T) (*Daemon, string, string) {
 		t.Fatal(err)
 	}
 	d := New(cfg, 80, runtime) // 80 is just a value; nothing binds it here
+	t.Cleanup(d.Close)
 	return d, proj, runtime
 }
 
@@ -212,6 +216,7 @@ func TestAPIDownAllStopsEverything(t *testing.T) {
 	}
 
 	d := New(cfg, 80, runtime)
+	t.Cleanup(d.Close)
 	t.Cleanup(func() { _ = d.DownAll() })
 
 	if _, err := d.UpWait(projA, nil, 0); err != nil {
@@ -253,6 +258,7 @@ func TestAPIDownAllStopsEverything(t *testing.T) {
 // can preserve it instead of falling back to the default loopback.
 func TestHealthReportsBind(t *testing.T) {
 	d := New(t.TempDir(), 80, t.TempDir())
+	t.Cleanup(d.Close)
 	d.SetBind("0.0.0.0")
 
 	srv := httptest.NewServer(d.API())

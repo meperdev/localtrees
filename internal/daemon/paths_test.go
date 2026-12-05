@@ -54,6 +54,7 @@ func newPathRouteDaemon(t *testing.T) *Daemon {
 	}
 
 	d := New(cfg, 7080, t.TempDir())
+	t.Cleanup(d.Close)
 	if err := d.Rebuild(); err != nil {
 		t.Fatalf("Rebuild: %v", err)
 	}
@@ -107,6 +108,7 @@ func TestPathRouteConflictIsAProblem(t *testing.T) {
 	}
 
 	d := New(cfg, 7080, t.TempDir())
+	t.Cleanup(d.Close)
 	if err := d.Rebuild(); err != nil {
 		t.Fatalf("Rebuild: %v", err)
 	}

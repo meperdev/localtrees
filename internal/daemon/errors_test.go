@@ -82,6 +82,7 @@ func TestAPIResolveNotInProjectHasCode(t *testing.T) {
 		"p.json": `{"name":"P","dir":"` + proj + `"}`,
 	})
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	srv := httptest.NewServer(d.API())
 	defer srv.Close()
 
@@ -101,6 +102,7 @@ func TestAPIResolveNotInProjectHasCode(t *testing.T) {
 
 func TestAPIRelativePathHasCode(t *testing.T) {
 	d := New(t.TempDir(), 80, t.TempDir())
+	t.Cleanup(d.Close)
 	srv := httptest.NewServer(d.API())
 	defer srv.Close()
 
