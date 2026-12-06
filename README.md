@@ -1,10 +1,31 @@
 <p align="center"><img src="docs/localtrees.svg" width="96" alt="LocalTrees"></p>
 
-# LocalTrees
+<h1 align="center">LocalTrees</h1>
 
-Ruteo local por hostname para worktrees en paralelo. Un binario Go, sin runtime:
-el daemon mantiene la tabla de rutas, asigna los puertos y supervisa los
-procesos; la CLI y el MCP son clientes del mismo core.
+<p align="center">
+  <a href="https://github.com/meperdev/localtrees/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/meperdev/localtrees?style=flat-square&label=release&labelColor=0f1a15&color=8ce0b0"></a>
+  <a href="https://github.com/meperdev/localtrees/actions/workflows/ci.yml"><img alt="ci" src="https://img.shields.io/github/actions/workflow/status/meperdev/localtrees/ci.yml?style=flat-square&label=ci&labelColor=0f1a15&color=8ce0b0"></a>
+  <img alt="platforms" src="https://img.shields.io/badge/platforms-linux%20%C2%B7%20macos%20%C2%B7%20wsl2-8ce0b0?style=flat-square&labelColor=0f1a15">
+  <img alt="go" src="https://img.shields.io/badge/go-1.27-8ce0b0?style=flat-square&labelColor=0f1a15">
+  <a href="https://github.com/meperdev/localtrees/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/meperdev/localtrees?style=flat-square&label=stars&labelColor=0f1a15&color=8ce0b0"></a>
+  <a href="https://github.com/meperdev/localtrees/commits/main"><img alt="last commit" src="https://img.shields.io/github/last-commit/meperdev/localtrees?style=flat-square&label=last%20commit&labelColor=0f1a15&color=8ce0b0"></a>
+</p>
+
+<p align="center">
+  <a href="#inicio-rápido">Inicio rápido</a> ·
+  <a href="#mcp">MCP</a> ·
+  <a href="#cli">CLI</a> ·
+  <a href="#dashboard">Dashboard</a> ·
+  <a href="#config">Config</a> ·
+  <a href="#docker">Docker</a> ·
+  <a href="#tareas">Tareas</a> ·
+  <a href="#migración-desde-devstack">Migración</a>
+</p>
+
+<p align="center"><b>Ruteo local por hostname para worktrees en paralelo.</b></p>
+
+Un binario Go, sin runtime: el daemon mantiene la tabla de rutas, asigna los
+puertos y supervisa los procesos; la CLI y el MCP son clientes del mismo core.
 
 ```
 http://meperpos.localhost:7080            -> el servicio "open" del worktree base
