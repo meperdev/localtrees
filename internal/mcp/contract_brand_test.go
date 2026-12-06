@@ -14,10 +14,10 @@ func firstLine(s string) string {
 }
 
 func TestContractCarriesLocalTreesBrand(t *testing.T) {
-	if got := firstLine(Instructions); got != "# LocalTrees — contrato para el agente" {
+	if got := firstLine(Instructions); got != "# LocalTrees agent contract" {
 		t.Errorf("instructions heading = %q", got)
 	}
-	if got := firstLine(Guide); got != "# LocalTrees — guía operativa" {
+	if got := firstLine(Guide); got != "# LocalTrees operator guide" {
 		t.Errorf("guide heading = %q", got)
 	}
 	for _, txt := range []string{Instructions, Guide} {

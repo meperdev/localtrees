@@ -55,6 +55,7 @@ func newGitRepo(t *testing.T) string {
 
 func TestResolveRejectsRelativePath(t *testing.T) {
 	d := New(t.TempDir(), 80, t.TempDir())
+	t.Cleanup(d.Close)
 	_, err := d.Resolve("relative/path")
 	if err == nil || !strings.Contains(err.Error(), "must be absolute") {
 		t.Fatalf("err = %v, want a must-be-absolute error", err)
@@ -72,6 +73,7 @@ func TestResolvePicksTheMostSpecificProject(t *testing.T) {
 		"b.json": `{"name":"B","dir":"` + sub + `"}`,
 	})
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 
 	inst, err := d.Resolve(filepath.Join(sub, "x"))
 	if err != nil {
@@ -98,6 +100,7 @@ func TestResolveMonorepoSubdirInAWorktree(t *testing.T) {
 		"p.json": `{"name":"P","dir":"` + mono + `","services":[]}`,
 	})
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 
 	inst, err := d.Resolve(filepath.Join(wt, "apps", "web"))
 	if err != nil {
@@ -124,6 +127,7 @@ func TestResolveAmbiguousProjects(t *testing.T) {
 		"b.json": `{"name":"B","dir":"` + dir + `"}`,
 	})
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 
 	_, err := d.Resolve(dir)
 	if err == nil || !strings.Contains(err.Error(), "ambiguous project") {
@@ -154,6 +158,7 @@ func TestRebuildKeepsFirstHostAndReportsConflict(t *testing.T) {
 		"p.json": `{"name":"P","dir":"` + repo + `","services":[{"id":"feat","url":"http://127.0.0.1:1","open":true}]}`,
 	})
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 
 	if err := d.Rebuild(); err != nil {
 		t.Fatalf("Rebuild: %v", err)
@@ -202,6 +207,7 @@ func TestRebuildSkipsInvalidTarget(t *testing.T) {
 			`{"id":"web","url":"http://127.0.0.1:1"}]}`,
 	})
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 
 	if err := d.Rebuild(); err != nil {
 		t.Fatalf("Rebuild: %v", err)

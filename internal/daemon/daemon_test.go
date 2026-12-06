@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,7 @@ func TestHandlerSeesRoutesBuiltAfterConstruction(t *testing.T) {
 	}
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	handler := d.Handler() // obtained before any route existed
 
 	if err := d.Rebuild(); err != nil {
@@ -56,6 +58,7 @@ func TestHandlerSeesRoutesBuiltAfterConstruction(t *testing.T) {
 func TestResolveRejectsUnknownPath(t *testing.T) {
 	cfg := t.TempDir()
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 	if _, err := d.Resolve(t.TempDir()); err == nil {
 		t.Fatal("expected an error for a path outside every declared project")
 	}
@@ -81,6 +84,7 @@ func TestRunTaskReturnsOutputAndExitCode(t *testing.T) {
 	}
 
 	d := New(cfg, 80, t.TempDir())
+	t.Cleanup(d.Close)
 
 	res, err := d.RunTask(proj, "hello", 10*time.Second)
 	if err != nil {
@@ -119,6 +123,7 @@ func newServiceDaemon(t *testing.T) (*Daemon, string, string) {
 		t.Fatal(err)
 	}
 	d := New(cfg, 80, runtime) // 80 is just a value; nothing binds it here
+	t.Cleanup(d.Close)
 	return d, proj, runtime
 }
 
@@ -136,7 +141,9 @@ func TestUpConcurrentSameInstanceStartsOneProcess(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, errs[i] = d.Up(proj, nil)
+			// A short wait keeps this serialization test fast; the default
+			// wait path is covered by wait_test.go.
+			_, errs[i] = d.UpWait(proj, nil, 0)
 		}()
 	}
 	wg.Wait()
@@ -168,7 +175,7 @@ func TestConcurrentRebuildAndUpDownIsRaceFree(t *testing.T) {
 		wg.Add(3)
 		go func() {
 			defer wg.Done()
-			if _, err := d.Up(proj, nil); err != nil {
+			if _, err := d.UpWait(proj, nil, 0); err != nil {
 				errCh <- err
 			}
 		}()
@@ -189,5 +196,118 @@ func TestConcurrentRebuildAndUpDownIsRaceFree(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent operation failed: %v", err)
+	}
+}
+
+// POST /api/down-all must stop every project's processes, not only one.
+func TestAPIDownAllStopsEverything(t *testing.T) {
+	projA := t.TempDir()
+	projB := t.TempDir()
+	cfg := t.TempDir()
+	runtime := t.TempDir()
+	for _, p := range []struct{ file, name, dir string }{
+		{"a.json", "A", projA},
+		{"b.json", "B", projB},
+	} {
+		body := `{"name":"` + p.name + `","dir":"` + p.dir + `","services":[{"id":"web","cmd":"sleep 30"}]}`
+		if err := os.WriteFile(filepath.Join(cfg, p.file), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d := New(cfg, 80, runtime)
+	t.Cleanup(d.Close)
+	t.Cleanup(func() { _ = d.DownAll() })
+
+	if _, err := d.UpWait(projA, nil, 0); err != nil {
+		t.Fatalf("Up A: %v", err)
+	}
+	if _, err := d.UpWait(projB, nil, 0); err != nil {
+		t.Fatalf("Up B: %v", err)
+	}
+
+	srv := httptest.NewServer(d.API())
+	defer srv.Close()
+
+	res, err := srv.Client().Post(srv.URL+"/api/down-all", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST down-all: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	var out struct {
+		Stopped int `json:"stopped"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Stopped != 2 {
+		t.Errorf("stopped = %d, want 2", out.Stopped)
+	}
+
+	for _, st := range d.mgr.List() {
+		if st.State != "exited" {
+			t.Errorf("%s = %s after down-all, want exited", st.Key, st.State)
+		}
+	}
+}
+
+// /api/health must report the bind address so a client restarting the daemon
+// can preserve it instead of falling back to the default loopback.
+func TestHealthReportsBind(t *testing.T) {
+	d := New(t.TempDir(), 80, t.TempDir())
+	t.Cleanup(d.Close)
+	d.SetBind("0.0.0.0")
+
+	srv := httptest.NewServer(d.API())
+	defer srv.Close()
+
+	res, err := srv.Client().Get(srv.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET health: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.StatusCode)
+	}
+	var out struct {
+		Bind string `json:"bind"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if out.Bind != "0.0.0.0" {
+		t.Fatalf("bind = %q, want 0.0.0.0", out.Bind)
+	}
+}
+
+// /api/health carries the daemon start time so clients can detect stale URLs
+// after a restart.
+func TestHealthReportsStartedAt(t *testing.T) {
+	d := New(t.TempDir(), 7080, t.TempDir())
+	t.Cleanup(d.Close)
+
+	srv := httptest.NewServer(d.API())
+	defer srv.Close()
+
+	res, err := srv.Client().Get(srv.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET health: %v", err)
+	}
+	defer res.Body.Close()
+	var out struct {
+		StartedAt string `json:"started_at"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	started, err := time.Parse(time.RFC3339, out.StartedAt)
+	if err != nil {
+		t.Fatalf("started_at %q is not RFC3339: %v", out.StartedAt, err)
+	}
+	if age := time.Since(started); age < -time.Minute || age > time.Minute {
+		t.Fatalf("started_at = %s, age %v; want the daemon's own start", out.StartedAt, age)
 	}
 }

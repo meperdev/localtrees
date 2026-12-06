@@ -51,17 +51,26 @@ type Instance struct {
 	URL      string        `json:"url,omitempty"` // the service to open
 	Services []ServiceView `json:"services"`
 	Tasks    []TaskView    `json:"tasks,omitempty"`
+	// RetryAfterMS is set when a requested service is still starting after an
+	// Up wait: the client should retry its status read after that many ms.
+	RetryAfterMS int `json:"retry_after_ms,omitempty"`
 }
 
 // Daemon holds the runtime state.
 type Daemon struct {
 	cfgDir      string
 	proxyPort   int
+	bind        string    // serve --bind; reported by /api/health
+	startedAt   time.Time // daemon start; reported by /api/health
 	runtimeDir  string
 	mgr         *supervisor.Manager
 	docker      *docker.Client
 	mu          sync.Mutex
 	dockerCache map[string]dockerProbe
+	// dockerUsers records, per compose project, the instance keys that started
+	// its compose services through Up. Down only stops compose when this set
+	// is empty for every other instance.
+	dockerUsers map[string]map[string]bool
 	table       atomic.Pointer[router.Table]
 	problems    atomic.Pointer[[]string]
 
@@ -82,16 +91,34 @@ func New(cfgDir string, proxyPort int, runtimeDir string) *Daemon {
 	d := &Daemon{
 		cfgDir:      cfgDir,
 		proxyPort:   proxyPort,
+		startedAt:   time.Now(),
 		runtimeDir:  runtimeDir,
-		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs")),
+		mgr:         supervisor.New(ports.New(runtimeDir), filepath.Join(runtimeDir, "logs"), filepath.Join(runtimeDir, "procs.json")),
 		docker:      docker.Detect(),
 		dockerCache: map[string]dockerProbe{},
+		dockerUsers: map[string]map[string]bool{},
 		instMu:      map[string]*sync.Mutex{},
 		jobs:        map[string]*job{},
 	}
 	d.table.Store(emptyTable())
 	d.problems.Store(&[]string{})
 	return d
+}
+
+// Close waits until every supervisor background goroutine has finished, so no
+// late persist writes into a runtime dir that is about to be removed. It never
+// stops services: daemon shutdown must leave children running for the next
+// daemon to adopt. serve does not call it (it would block until every child
+// exits); it exists for tests and orderly embedding after Down/DownAll.
+func (d *Daemon) Close() { d.mgr.Wait() }
+
+// SetBind records the address the proxy listens on. The serve command calls it
+// once at startup; /api/health reports it so a client can restart the daemon
+// with the same bind.
+func (d *Daemon) SetBind(bind string) {
+	d.mu.Lock()
+	d.bind = bind
+	d.mu.Unlock()
 }
 
 // lockInstance serializes Up and Down for one project+worktree and returns the
@@ -162,11 +189,11 @@ func (d *Daemon) Rebuild() error { return d.rebuild() }
 // beats the whole repo, and a deeper declared dir beats its parent.
 func (d *Daemon) Resolve(path string) (Instance, error) {
 	if !filepath.IsAbs(path) {
-		return Instance{}, fmt.Errorf("path must be absolute: %s", path)
+		return Instance{}, errorf(CodeInvalidPath, "path must be absolute: %s", path)
 	}
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return Instance{}, err
+		return Instance{}, errorf(CodeConfigInvalid, "%v", err)
 	}
 
 	wt, wtErr := worktree.Resolve(path)
@@ -209,10 +236,10 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 	}
 
 	if len(store.Projects) == 0 {
-		return Instance{}, fmt.Errorf("no hay proyectos declarados en %s", d.cfgDir)
+		return Instance{}, errorf(CodeConfigInvalid, "no projects declared in %s", d.cfgDir)
 	}
 	if len(matches) == 0 {
-		return Instance{}, fmt.Errorf("ningún proyecto declarado contiene %s", path)
+		return Instance{}, errorf(CodeNotInProject, "no declared project contains %s", path)
 	}
 
 	best := matches[0].score
@@ -233,33 +260,80 @@ func (d *Daemon) Resolve(path string) (Instance, error) {
 			ids = append(ids, m.project.ID)
 		}
 		sort.Strings(ids)
-		return Instance{}, fmt.Errorf("ambiguous project for %s: %s", path, strings.Join(ids, ", "))
+		return Instance{}, errorf(CodeAmbiguousProject, "ambiguous project for %s: %s", path, strings.Join(ids, ", "))
 	}
 	return d.instance(chosen[0].project, chosen[0].wt, states(d.mgr.List())), nil
 }
 
-// Up starts the requested services (all managed ones by default) and rebuilds
-// the route table.
+// How long Up waits for services and how often it probes while waiting.
+const (
+	// DefaultUpWait is the wait applied by Up when the caller passes none.
+	DefaultUpWait = 20 * time.Second
+	maxUpWait     = 55 * time.Second
+	upWaitPoll    = 250 * time.Millisecond
+	upRetryAfter  = 2000
+)
+
+// upTarget is one managed service UpWait polls after starting: its supervisor
+// key, service id and the per-service wait cap from config (0 means none).
+type upTarget struct {
+	key     string
+	service string
+	cap     time.Duration
+}
+
+// Up starts the requested services (all managed ones by default) and waits up
+// to the default budget for them to become ready.
 func (d *Daemon) Up(path string, only []string) (Instance, error) {
+	return d.UpWait(path, only, DefaultUpWait)
+}
+
+// UpWait starts the requested services, rebuilds the route table and waits up
+// to wait for every requested managed service to reach up or exited. The
+// per-instance lock is released before polling: the probes only read state, so
+// a concurrent Down is never blocked behind the wait. A service still starting
+// comes back with RetryAfterMS set.
+func (d *Daemon) UpWait(path string, only []string, wait time.Duration) (Instance, error) {
 	inst, err := d.Resolve(path)
 	if err != nil {
 		return Instance{}, err
 	}
 
+	targets, err := d.startInstance(inst, only)
+	if err != nil {
+		return Instance{}, err
+	}
+
+	deadline := time.Now().Add(wait)
+	d.waitReady(targets, deadline)
+
+	out, err := d.Resolve(path)
+	if err != nil {
+		return Instance{}, err
+	}
+	if anyStarting(out, targets) {
+		out.RetryAfterMS = upRetryAfter
+	}
+	return out, nil
+}
+
+// startInstance holds the per-instance lock while it starts services and
+// rebuilds, and returns the services UpWait must poll.
+func (d *Daemon) startInstance(inst Instance, only []string) ([]upTarget, error) {
 	unlock := d.lockInstance(inst.Project, inst.Worktree)
 	defer unlock()
 
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return Instance{}, err
+		return nil, errorf(CodeConfigInvalid, "%v", err)
 	}
 	p, ok := store.Projects[inst.Project]
 	if !ok {
-		return Instance{}, fmt.Errorf("proyecto %q desapareció de la config", inst.Project)
+		return nil, errorf(CodeConfigInvalid, "project %q disappeared from config", inst.Project)
 	}
 
 	if bad := unknownService(p, only); bad != "" {
-		return Instance{}, fmt.Errorf("unknown service %q in %s", bad, p.ID)
+		return nil, errorf(CodeUnknownService, "unknown service %q in %s", bad, p.ID)
 	}
 
 	for _, s := range p.Services {
@@ -267,10 +341,12 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			continue
 		}
 		if err := d.composeUp(p, s); err != nil {
-			return Instance{}, err
+			return nil, err
 		}
+		d.addDockerUser(inst.Project, inst.Worktree)
 	}
 
+	targets := make([]upTarget, 0, len(p.Services))
 	for _, s := range p.Services {
 		if s.Cmd == "" || !wanted(only, s.ID) {
 			continue
@@ -280,10 +356,11 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			dir = filepath.Join(inst.Dir, s.Dir)
 		}
 		if !worktree.DirExists(dir) {
-			return Instance{}, fmt.Errorf("servicio %q: no existe el directorio %s", s.ID, dir)
+			return nil, errorf(CodeStartFailed, "service %q: directory %s does not exist", s.ID, dir)
 		}
+		k := key(inst.Project, inst.Worktree, s.ID)
 		_, err := d.mgr.Up(supervisor.Spec{
-			Key:       key(inst.Project, inst.Worktree, s.ID),
+			Key:       k,
 			Project:   inst.Project,
 			Worktree:  inst.Worktree,
 			Service:   s.ID,
@@ -293,14 +370,77 @@ func (d *Daemon) Up(path string, only []string) (Instance, error) {
 			Port:      s.Port,
 		})
 		if err != nil {
-			return Instance{}, err
+			return nil, errorf(CodeStartFailed, "service %q: %w", s.ID, err)
 		}
+		targets = append(targets, upTarget{key: k, service: s.ID, cap: time.Duration(s.Wait) * time.Second})
 	}
 
 	if err := d.rebuild(); err != nil {
-		return Instance{}, err
+		return nil, err
 	}
-	return d.Resolve(path)
+	return targets, nil
+}
+
+// waitReady polls the started services until each is up or exited, until a
+// service's own wait cap passes, or until the deadline. Probes go through
+// Manager.List, which runs them outside its lock.
+func (d *Daemon) waitReady(targets []upTarget, deadline time.Time) {
+	if len(targets) == 0 {
+		return
+	}
+	// Cap each service at its config wait when that is smaller than the
+	// caller's budget; a zero cap leaves the caller's budget in charge.
+	caps := make([]time.Time, len(targets))
+	start := time.Now()
+	for i, t := range targets {
+		caps[i] = deadline
+		if t.cap > 0 {
+			if own := start.Add(t.cap); own.Before(caps[i]) {
+				caps[i] = own
+			}
+		}
+	}
+
+	keys := make([]string, len(targets))
+	for i, t := range targets {
+		keys[i] = t.key
+	}
+	for {
+		now := time.Now()
+		live := make(map[string]string, len(targets))
+		for _, st := range d.mgr.Statuses(keys) {
+			live[st.Key] = st.State
+		}
+		pending := false
+		for i, t := range targets {
+			state, known := live[t.key]
+			if known && (state == "up" || state == "exited") {
+				continue
+			}
+			if now.After(caps[i]) || now.After(deadline) {
+				continue
+			}
+			pending = true
+		}
+		if !pending {
+			return
+		}
+		time.Sleep(upWaitPoll)
+	}
+}
+
+// anyStarting reports whether a polled service is still starting in inst.
+func anyStarting(inst Instance, targets []upTarget) bool {
+	wantedIDs := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		wantedIDs[t.service] = true
+	}
+	for _, sv := range inst.Services {
+		if wantedIDs[sv.ID] && sv.State == "starting" {
+			return true
+		}
+	}
+	return false
 }
 
 // Down stops every managed service of the instance and rebuilds routes. The
@@ -311,22 +451,32 @@ func (d *Daemon) Down(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return d.downInstance(inst)
+}
 
+// downInstance stops one already-resolved instance. It is separate from Down
+// so callers that hold a worktree tag (Up started it, for example) can test the
+// docker user bookkeeping without a git checkout.
+func (d *Daemon) downInstance(inst Instance) (string, error) {
 	unlock := d.lockInstance(inst.Project, inst.Worktree)
 	defer unlock()
 
 	if err := d.mgr.DownAll(key(inst.Project, inst.Worktree, "")); err != nil {
 		return "", err
 	}
+	// The processes are stopped, so this instance no longer uses the compose
+	// stack. Drop the claim before the later steps: if loading the config fails,
+	// the last remaining instance's Down must still be able to stop the stack.
+	d.removeDockerUser(inst.Project, inst.Worktree)
 
 	notice := ""
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return "", err
+		return "", errorf(CodeConfigInvalid, "%v", err)
 	}
 	if p, ok := store.Projects[inst.Project]; ok {
 		if keep, owner := d.keepDocker(inst.Project, inst.Worktree); keep {
-			notice = "dejo docker arriba, " + owner + " sigue usándolo"
+			notice = "docker left running: " + owner + " still uses it"
 		} else {
 			for _, s := range p.Services {
 				if s.Compose == "" {
@@ -341,6 +491,16 @@ func (d *Daemon) Down(path string) (string, error) {
 	return notice, d.rebuild()
 }
 
+// DownAll stops every managed process across every project and worktree, then
+// rebuilds the routes. Daemon shutdown leaves children running so the next
+// daemon adopts them; this is the one explicit full stop.
+func (d *Daemon) DownAll() error {
+	if err := d.mgr.DownEverything(); err != nil {
+		return err
+	}
+	return d.rebuild()
+}
+
 // Logs returns the last lines of one service log.
 func (d *Daemon) Logs(path, service string, lines int) (string, error) {
 	inst, err := d.Resolve(path)
@@ -350,7 +510,7 @@ func (d *Daemon) Logs(path, service string, lines int) (string, error) {
 	k := key(inst.Project, inst.Worktree, service)
 	logPath, ok := d.mgr.LogPath(k)
 	if !ok {
-		return "", fmt.Errorf("%s no está corriendo", k)
+		return "", errorf(CodeServiceNotRunning, "%s is not running", k)
 	}
 	return tail(logPath, lines)
 }
@@ -366,16 +526,16 @@ func (d *Daemon) rebuild() error {
 
 	store, problems, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return err
+		return errorf(CodeConfigInvalid, "%v", err)
 	}
 
 	live := states(d.mgr.List())
-	byHost := map[string]router.Route{}
+	byRoute := map[string]router.Route{}
 	routes := make([]router.Route, 0)
 
-	// add validates a route before it joins the table. A bad target or a host
-	// already claimed is a problem, not a reason to drop the whole table: the
-	// processes are already running by the time the table is rebuilt.
+	// add validates a route before it joins the table. A bad target or a
+	// host+path already claimed is a problem, not a reason to drop the whole
+	// table: the processes are already running by the time it is rebuilt.
 	add := func(r router.Route) {
 		host := router.NormalizeHost(r.Host)
 		target, err := url.Parse(strings.TrimSuffix(r.Target, "/"))
@@ -383,12 +543,13 @@ func (d *Daemon) rebuild() error {
 			problems = append(problems, fmt.Errorf("host %s: invalid target %q", r.Host, r.Target))
 			return
 		}
-		if first, taken := byHost[host]; taken {
-			problems = append(problems, fmt.Errorf("host %s is claimed by %s and %s", host, routeOwner(first), routeOwner(r)))
+		k := host + "\x00" + r.Path
+		if first, taken := byRoute[k]; taken {
+			problems = append(problems, fmt.Errorf("route %s%s is claimed by %s and %s", host, r.Path, routeOwner(first), routeOwner(r)))
 			return
 		}
 		r.Host = host
-		byHost[host] = r
+		byRoute[k] = r
 		routes = append(routes, r)
 	}
 
@@ -396,6 +557,10 @@ func (d *Daemon) rebuild() error {
 		p := store.Projects[id]
 		for _, wt := range worktreesFor(p) {
 			inst := d.instance(p, wt, live)
+			views := make(map[string]*ServiceView, len(inst.Services))
+			for i := range inst.Services {
+				views[inst.Services[i].ID] = &inst.Services[i]
+			}
 			var root *ServiceView
 			for i := range inst.Services {
 				sv := &inst.Services[i]
@@ -411,6 +576,37 @@ func (d *Daemon) rebuild() error {
 				})
 				if sv.Open && root == nil {
 					root = sv
+				}
+			}
+			// Path routes need both ends up: an owner without a target is not
+			// running, and a target without one is simply not started yet.
+			for _, s := range p.Services {
+				owner := views[s.ID]
+				if owner == nil || owner.Target == "" {
+					continue
+				}
+				for _, pr := range s.Routes {
+					target := views[pr.Service]
+					if target == nil || target.Target == "" {
+						problems = append(problems, fmt.Errorf(
+							"path %s%s → %s is not running",
+							hostFor(s.ID, wt.Tag, p.ID), pr.Path, pr.Service))
+						continue
+					}
+					route := router.Route{
+						Host:        hostFor(s.ID, wt.Tag, p.ID),
+						Path:        pr.Path,
+						StripPrefix: pr.StripPrefix,
+						Target:      target.Target,
+						Project:     p.ID,
+						Service:     target.ID,
+						Worktree:    wt.Tag,
+					}
+					add(route)
+					if root != nil && root.ID == s.ID {
+						route.Host = hostFor("", wt.Tag, p.ID)
+						add(route)
+					}
 				}
 			}
 			if root != nil {
@@ -647,11 +843,17 @@ func (d *Daemon) API() http.Handler {
 		// The config dir and port are part of the identity: a client that
 		// asked for a different config must not be silently served by this
 		// daemon.
+		d.mu.Lock()
+		bind := d.bind
+		startedAt := d.startedAt
+		d.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     true,
-			"config": d.cfgDir,
-			"port":   d.proxyPort,
-			"pid":    os.Getpid(),
+			"ok":         true,
+			"config":     d.cfgDir,
+			"port":       d.proxyPort,
+			"bind":       bind,
+			"pid":        os.Getpid(),
+			"started_at": startedAt.UTC().Format(time.RFC3339),
 		})
 	})
 
@@ -690,16 +892,21 @@ func (d *Daemon) API() http.Handler {
 		var body struct {
 			Path     string   `json:"path"`
 			Services []string `json:"services"`
+			WaitMS   *int     `json:"wait_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Path == "" {
-			writeErr(w, errors.New("falta path"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing path"))
 			return
 		}
-		inst, err := d.Up(body.Path, body.Services)
+		wait := DefaultUpWait
+		if body.WaitMS != nil {
+			wait = upWait(*body.WaitMS)
+		}
+		inst, err := d.UpWait(body.Path, body.Services, wait)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -712,11 +919,11 @@ func (d *Daemon) API() http.Handler {
 			Path string `json:"path"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Path == "" {
-			writeErr(w, errors.New("falta path"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing path"))
 			return
 		}
 		notice, err := d.Down(body.Path)
@@ -725,6 +932,20 @@ func (d *Daemon) API() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "notice": notice})
+	})
+
+	mux.HandleFunc("POST /api/down-all", func(w http.ResponseWriter, r *http.Request) {
+		stopped := 0
+		for _, st := range d.mgr.List() {
+			if st.State != "exited" {
+				stopped++
+			}
+		}
+		if err := d.DownAll(); err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"stopped": stopped})
 	})
 
 	mux.HandleFunc("GET /api/logs", func(w http.ResponseWriter, r *http.Request) {
@@ -757,11 +978,11 @@ func (d *Daemon) API() http.Handler {
 			WaitMS *int   `json:"wait_ms"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Path == "" || body.ID == "" {
-			writeErr(w, errors.New("faltan path e id"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing path and id"))
 			return
 		}
 		wait := 30 * time.Second
@@ -784,7 +1005,7 @@ func (d *Daemon) API() http.Handler {
 	mux.HandleFunc("GET /api/task/status", func(w http.ResponseWriter, r *http.Request) {
 		job := r.URL.Query().Get("job")
 		if job == "" {
-			writeErr(w, errors.New("falta job"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing job"))
 			return
 		}
 		wait := 30 * time.Second
@@ -805,11 +1026,11 @@ func (d *Daemon) API() http.Handler {
 			Job string `json:"job"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, err)
+			writeErr(w, errorf(CodeInvalidArguments, "invalid request body: %v", err))
 			return
 		}
 		if body.Job == "" {
-			writeErr(w, errors.New("falta job"))
+			writeErr(w, errorf(CodeInvalidArguments, "missing job"))
 			return
 		}
 		res, err := d.CancelTask(body.Job)
@@ -821,6 +1042,18 @@ func (d *Daemon) API() http.Handler {
 	})
 
 	return mux
+}
+
+// upWait clamps a client-supplied up wait in milliseconds to [0, 55 s], always
+// below the client's 120 s timeout.
+func upWait(ms int) time.Duration {
+	if ms < 0 {
+		ms = 0
+	}
+	if ms > int(maxUpWait/time.Millisecond) {
+		ms = int(maxUpWait / time.Millisecond)
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // taskWait clamps a client-supplied wait in milliseconds to [0, 60 s], keeping
@@ -846,8 +1079,4 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeErr(w http.ResponseWriter, err error) {
-	writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 }

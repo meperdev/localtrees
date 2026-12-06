@@ -9,10 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"localtrees/internal/config"
+	"localtrees/internal/proc"
 	"localtrees/internal/worktree"
 )
 
@@ -104,11 +104,11 @@ func (d *Daemon) resolveTask(path, id string) (config.Task, string, string, erro
 	}
 	store, _, err := config.LoadDir(d.cfgDir)
 	if err != nil {
-		return config.Task{}, "", "", err
+		return config.Task{}, "", "", errorf(CodeConfigInvalid, "%v", err)
 	}
 	p, ok := store.Projects[inst.Project]
 	if !ok {
-		return config.Task{}, "", "", fmt.Errorf("proyecto %q desapareció de la config", inst.Project)
+		return config.Task{}, "", "", errorf(CodeConfigInvalid, "project %q disappeared from config", inst.Project)
 	}
 
 	tasks, err := p.TaskList()
@@ -123,12 +123,12 @@ func (d *Daemon) resolveTask(path, id string) (config.Task, string, string, erro
 		}
 	}
 	if task == nil {
-		return config.Task{}, "", "", fmt.Errorf("no existe la tarea %q en %s", id, inst.Project)
+		return config.Task{}, "", "", errorf(CodeUnknownTask, "task %q does not exist in %s", id, inst.Project)
 	}
 
 	if len(task.Needs) > 0 {
 		if _, err := d.Up(inst.Dir, task.Needs); err != nil {
-			return config.Task{}, "", "", fmt.Errorf("levantando dependencias de %q: %w", id, err)
+			return config.Task{}, "", "", errorf(CodeStartFailed, "starting dependencies of %q: %w", id, err)
 		}
 	}
 
@@ -137,7 +137,7 @@ func (d *Daemon) resolveTask(path, id string) (config.Task, string, string, erro
 		dir = filepath.Join(inst.Dir, task.Dir)
 	}
 	if !worktree.DirExists(dir) {
-		return config.Task{}, "", "", fmt.Errorf("tarea %q: no existe el directorio %s", id, dir)
+		return config.Task{}, "", "", errorf(CodeStartFailed, "task %q: directory %s does not exist", id, dir)
 	}
 	return *task, key(inst.Project, inst.Worktree, id), dir, nil
 }
@@ -195,10 +195,10 @@ func (d *Daemon) StartTask(path, id string, limit time.Duration) (string, error)
 
 	cmd := exec.CommandContext(ctx, shell, args...)
 	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = proc.NewGroupAttr()
 	// Kill the whole process group, not just the shell: a task can leave
 	// children behind and they must not outlive cancellation.
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.Cancel = func() error { return proc.SignalGroup(cmd.Process.Pid, proc.Kill) }
 	// A background child that inherits stdout must not hang Wait forever.
 	cmd.WaitDelay = 2 * time.Second
 
@@ -257,7 +257,7 @@ func (d *Daemon) WaitTask(jobID string, wait time.Duration) (TaskResult, error) 
 	j, ok := d.jobs[jobID]
 	d.jobsMu.Unlock()
 	if !ok {
-		return TaskResult{}, fmt.Errorf("unknown task job %q", jobID)
+		return TaskResult{}, errorf(CodeUnknownJob, "unknown task job %q", jobID)
 	}
 
 	if wait <= 0 {
@@ -284,7 +284,7 @@ func (d *Daemon) CancelTask(jobID string) (TaskResult, error) {
 	j, ok := d.jobs[jobID]
 	d.jobsMu.Unlock()
 	if !ok {
-		return TaskResult{}, fmt.Errorf("unknown task job %q", jobID)
+		return TaskResult{}, errorf(CodeUnknownJob, "unknown task job %q", jobID)
 	}
 	j.cancel()
 	return d.WaitTask(jobID, 5*time.Second)

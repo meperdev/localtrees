@@ -62,14 +62,31 @@ func (c *Client) Instances() ([]daemon.Instance, error) {
 	return out, err
 }
 
-// Up starts services for the instance at path.
+// Up starts services for the instance at path and lets the daemon apply its
+// default wait for health.
 func (c *Client) Up(path string, services []string) (daemon.Instance, error) {
+	return c.up(context.Background(), path, services, nil)
+}
+
+// UpWait starts services and waits up to wait for them to become ready.
+func (c *Client) UpWait(ctx context.Context, path string, services []string, wait time.Duration) (daemon.Instance, error) {
+	ms := int(wait.Milliseconds())
+	return c.up(ctx, path, services, &ms)
+}
+
+// up sends the shared up request. A nil waitMS omits wait_ms so the daemon's
+// default applies.
+func (c *Client) up(ctx context.Context, path string, services []string, waitMS *int) (daemon.Instance, error) {
 	var out daemon.Instance
 	abs, err := absPath(path)
 	if err != nil {
 		return out, err
 	}
-	err = c.post(context.Background(), "/api/up", map[string]any{"path": abs, "services": services}, &out)
+	body := map[string]any{"path": abs, "services": services}
+	if waitMS != nil {
+		body["wait_ms"] = *waitMS
+	}
+	err = c.post(ctx, "/api/up", body, &out)
 	return out, err
 }
 
@@ -87,11 +104,34 @@ func (c *Client) Down(path string) (string, error) {
 	return out.Notice, err
 }
 
+// DownAll stops every managed process across every project and returns how many
+// were running. It is the only command that kills adopted children.
+func (c *Client) DownAll() (int, error) {
+	var out struct {
+		Stopped int `json:"stopped"`
+	}
+	err := c.post(context.Background(), "/api/down-all", map[string]any{}, &out)
+	return out.Stopped, err
+}
+
 // Routes returns the live route table.
 func (c *Client) Routes() ([]router.Route, error) {
 	var out []router.Route
 	err := c.get(context.Background(), "/api/routes", nil, &out)
 	return out, err
+}
+
+// Problems returns the config and route problems of the last rebuild. It is
+// always a slice, never nil.
+func (c *Client) Problems() ([]string, error) {
+	var out []string
+	if err := c.get(context.Background(), "/api/problems", nil, &out); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out, nil
 }
 
 // Logs returns the tail of one service log.
@@ -144,19 +184,46 @@ func (c *Client) post(ctx context.Context, path string, body any, out any) error
 func decode(res *http.Response, out any) error {
 	defer res.Body.Close()
 	if res.StatusCode >= 400 {
+		apiErr := &APIError{Status: res.StatusCode}
 		var e struct {
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
-		if err := json.NewDecoder(res.Body).Decode(&e); err == nil && e.Error != "" {
-			return fmt.Errorf("%s", e.Error)
+		if err := json.NewDecoder(res.Body).Decode(&e); err == nil {
+			apiErr.Message = e.Error
+			apiErr.Code = e.Code
 		}
-		return fmt.Errorf("daemon respondió %s", res.Status)
+		if apiErr.Code == "" {
+			apiErr.Code = CodeInternal
+		}
+		if apiErr.Message == "" {
+			apiErr.Message = fmt.Sprintf("daemon answered %s", res.Status)
+		}
+		return apiErr
 	}
 	if out == nil {
 		return nil
 	}
 	return json.NewDecoder(res.Body).Decode(out)
 }
+
+// Codes that the client emits and the MCP contract also names.
+const (
+	CodeInternal     = "internal"
+	CodeTaskTimeout  = "task_timeout"
+	CodeTaskCanceled = "task_canceled"
+)
+
+// APIError is a coded error answered by the daemon. Code is stable; Message is
+// for humans.
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+// Error implements error.
+func (e *APIError) Error() string { return e.Message }
 
 // TaskStart starts a declared task and waits up to wait for it to finish. The
 // returned result is either final or State "running" with a Job id.
@@ -211,20 +278,28 @@ func (c *Client) Task(path, id string) (daemon.TaskResult, error) {
 	}
 	switch res.State {
 	case "timeout":
-		return res, fmt.Errorf("la tarea %q superó el tiempo límite", id)
+		return res, &APIError{
+			Code:    CodeTaskTimeout,
+			Message: fmt.Sprintf("task %q exceeded its time limit", id),
+		}
 	case "canceled":
-		return res, fmt.Errorf("la tarea %q fue cancelada", id)
+		return res, &APIError{
+			Code:    CodeTaskCanceled,
+			Message: fmt.Sprintf("task %q was canceled", id),
+		}
 	}
 	return res, nil
 }
 
 // Info is the daemon's identity, used to detect a daemon started with another
-// config or another proxy port.
+// config or another proxy port, and to preserve its bind on a restart.
 type Info struct {
-	OK     bool   `json:"ok"`
-	Config string `json:"config"`
-	Port   int    `json:"port"`
-	PID    int    `json:"pid"`
+	OK        bool   `json:"ok"`
+	Config    string `json:"config"`
+	Port      int    `json:"port"`
+	Bind      string `json:"bind"`
+	PID       int    `json:"pid"`
+	StartedAt string `json:"started_at"`
 }
 
 // Info reads the daemon identity.
