@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -418,27 +419,45 @@ func healthy(tpl string, port int) bool {
 		return portAccepts(port)
 	}
 	u := strings.ReplaceAll(tpl, "{port}", strconv.Itoa(port))
-	client := http.Client{Timeout: 700 * time.Millisecond}
-	res, err := client.Get(u)
-	if err != nil {
-		return false
+	urls := []string{u}
+	if parsed, err := url.Parse(u); err == nil {
+		if host := parsed.Hostname(); host == "127.0.0.1" || host == "::1" {
+			other := "::1"
+			if host == "::1" {
+				other = "127.0.0.1"
+			}
+			alt := *parsed
+			alt.Host = net.JoinHostPort(other, parsed.Port())
+			urls = append(urls, alt.String())
+		}
 	}
-	res.Body.Close()
-	return res.StatusCode >= 200 && res.StatusCode < 400
+	client := http.Client{Timeout: 700 * time.Millisecond}
+	for _, candidate := range urls {
+		res, err := client.Get(candidate)
+		if err != nil {
+			continue
+		}
+		res.Body.Close()
+		return res.StatusCode >= 200 && res.StatusCode < 400
+	}
+	return false
 }
 
-// portAccepts dials the loopback address the daemon assigned. A refused or
-// timed-out connect means the service is still starting.
+// portAccepts dials either loopback address the daemon may target: a service
+// bound only to IPv6 localhost (modern Node) counts as listening too. A
+// refused or timed-out connect means the service is still starting.
 func portAccepts(port int) bool {
 	if port <= 0 {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 300*time.Millisecond)
-	if err != nil {
-		return false
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 300*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return true
+		}
 	}
-	conn.Close()
-	return true
+	return false
 }
 
 func safeName(key string) string {

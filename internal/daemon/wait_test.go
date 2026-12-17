@@ -229,3 +229,18 @@ func jsonString(s string) string {
 	raw, _ := json.Marshal(s)
 	return string(raw)
 }
+
+// A dev server that binds only ::1 (Node's default localhost binding) must
+// become ready through a localhost health URL.
+func TestUpWaitsForIPv6OnlyDevServer(t *testing.T) {
+	py := python3OrSkip(t)
+	d, proj := newWaitDaemon(t, `[{"id":"web","cmd":"exec `+py+` -m http.server $PORT --bind ::1","health":"http://localhost:{port}/"}]`)
+
+	inst, err := d.UpWait(proj, nil, 10*time.Second)
+	if err != nil {
+		t.Fatalf("UpWait: %v", err)
+	}
+	if got := stateOf(inst, "web"); got != "up" {
+		t.Fatalf("web state = %q, want up", got)
+	}
+}
