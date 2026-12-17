@@ -16,6 +16,7 @@
   <a href="#mcp">MCP</a> ·
   <a href="#cli">CLI</a> ·
   <a href="#dashboard">Dashboard</a> ·
+  <a href="#herdr-app">Herdr App</a> ·
   <a href="#config">Config</a> ·
   <a href="#docker">Docker</a> ·
   <a href="#tareas">Tareas</a> ·
@@ -182,6 +183,33 @@ localtrees bar --format waybar          # adaptador para tu barra
 
 `switch` usa `fzf` si está; si no, lista numerada por stdin. `bar` emite
 `plain`, `waybar` o `json`: el core no sabe qué barra tienes.
+
+## Herdr App
+
+El mod [LocalTrees for Herdr](https://github.com/meperdev/herdr-localtrees)
+lleva este panel a la app de escritorio [Herdr](https://herdr.dev): navegador
+de worktrees agrupado por proyecto, estado y URLs de cada servicio, tareas como
+jobs con salida en vivo y cancelación, logs de procesos y Docker Compose, y
+acciones para levantar o bajar el stack y reparar directorios faltantes. Se
+abre con `Alt+Shift+S`, desde la paleta (`LocalTrees`) o con el ícono del árbol
+en la barra de estado.
+
+![LocalTrees for Herdr](https://raw.githubusercontent.com/meperdev/herdr-localtrees/main/localtrees/preview.png)
+
+Vive en su propio repo (`meperdev/herdr-localtrees`, topic `herdr-mod`) y es un
+cliente externo de la API y la CLI de LocalTrees: no requiere cambios en este
+repo. Necesitás Herdr App 0.1.15 o superior y `localtrees` en el `PATH` o en
+`~/.local/bin/localtrees`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/meperdev/herdr-localtrees/main/install.sh | sh
+```
+
+El instalador copia el mod, mergea sus teclas sin pisar las tuyas y agrega el
+launcher a un layout personal con barra de estado; los layouts que vienen con
+Herdr no se tocan. La guía completa, el contrato de UI y el desinstalador están
+en el [README del mod](https://github.com/meperdev/herdr-localtrees) y en su
+[`RECIPE.md`](https://github.com/meperdev/herdr-localtrees/blob/main/localtrees/RECIPE.md).
 
 ## Config
 
