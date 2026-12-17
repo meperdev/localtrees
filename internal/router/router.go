@@ -6,6 +6,7 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -101,8 +102,51 @@ func NewTable(routes []Route) (*Table, error) {
 	return t, nil
 }
 
+func isLoopbackIP(host string) bool {
+	return host == "127.0.0.1" || host == "::1"
+}
+
+// dialLoopback connects to either loopback family when the target names one.
+// Dev servers on modern Node bind localhost to ::1 only; the daemon publishes
+// 127.0.0.1 targets, so trying the other family keeps both reachable. A
+// refused IPv4 connect fails immediately, so IPv4-only servers pay nothing.
+func dialLoopback(ctx context.Context, _ string, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	candidates := []string{addr}
+	switch host {
+	case "127.0.0.1":
+		candidates = append(candidates, net.JoinHostPort("::1", port))
+	case "::1":
+		candidates = append(candidates, net.JoinHostPort("127.0.0.1", port))
+	}
+	var firstErr error
+	for _, candidate := range candidates {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", candidate)
+		if err == nil {
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, firstErr
+}
+
 func newProxy(target *url.URL, host, prefix string, strip bool) *httputil.ReverseProxy {
+	var transport http.RoundTripper
+	if isLoopbackIP(target.Hostname()) {
+		cloned := http.DefaultTransport.(*http.Transport).Clone()
+		cloned.DialContext = dialLoopback
+		transport = cloned
+	}
 	return &httputil.ReverseProxy{
+		Transport: transport,
 		// -1 flushes every write immediately: dev servers stream HMR payloads
 		// and SSR chunks, and buffering them makes the app feel broken.
 		FlushInterval: -1,

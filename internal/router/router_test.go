@@ -308,3 +308,36 @@ func TestPathRouteStripPrefixAndForwardedPrefix(t *testing.T) {
 		t.Errorf("stripped to empty path = %q, want /", got)
 	}
 }
+
+// A dev server that binds only IPv6 loopback (Node's default for localhost on
+// modern systems) must still be reachable through the 127.0.0.1 target the
+// daemon advertises for the route.
+func TestProxyFallsBackToIPv6Loopback(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Backend", "v6")
+		fmt.Fprint(w, "backend=v6")
+	}))
+	_ = backend.Listener.Close()
+	backend.Listener = ln
+	backend.Start()
+	defer backend.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	table := mustTable(t, []Route{{Host: "v6.demo.localhost", Target: fmt.Sprintf("http://127.0.0.1:%d", port)}})
+	proxy := httptest.NewServer(table.Handler())
+	defer proxy.Close()
+
+	res := proxyGet(t, proxy.URL, "v6.demo.localhost", "/")
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", res.StatusCode, body)
+	}
+	if got := string(body); got != "backend=v6" {
+		t.Fatalf("body = %q, want backend=v6", got)
+	}
+}

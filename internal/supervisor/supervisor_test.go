@@ -609,3 +609,31 @@ func TestLogsArePrivate(t *testing.T) {
 		t.Fatalf("log dir mode = %04o, want 0700", got)
 	}
 }
+
+func TestPortAcceptsIPv6Loopback(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	if !portAccepts(port) {
+		t.Fatalf("portAccepts(%d) = false for an IPv6 loopback listener, want true", port)
+	}
+}
+
+func TestHealthyFallsBackToIPv6Loopback(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+	if !healthy("http://127.0.0.1:"+strconv.Itoa(port)+"/", 0) {
+		t.Fatalf("healthy() = false for an IPv6 loopback health server addressed as 127.0.0.1, want true")
+	}
+}
